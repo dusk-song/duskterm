@@ -1632,6 +1632,7 @@ const searchError = ref('');
 let searchInputDebounceTimer = null;
 let searchRefreshTimer = null;
 let searchUiToken = 0;
+let searchRevealToken = null;
 let searchFocusToken = 0;
 let searchAddon = null;
 const searchDecorations = {
@@ -1659,6 +1660,7 @@ const cancelSearchScheduling = () => {
   clearTimeout(searchRefreshTimer);
   searchRefreshTimer = null;
   searchUiToken++;
+  searchRevealToken = null;
 };
 const scheduleSearchRefresh = () => {
   if (!props.active || !searchVisible.value || !hasValidSearchKeyword()) return;
@@ -1667,6 +1669,10 @@ const scheduleSearchRefresh = () => {
   if (searchRefreshTimer) return;
   searchRefreshTimer = setTimeout(() => {
     searchRefreshTimer = null;
+    if (searchInputDebounceTimer || searchRevealToken !== null) {
+      scheduleSearchRefresh();
+      return;
+    }
     void performSearch(0, { reveal: false });
   }, SEARCH_REFRESH_MS);
 };
@@ -1836,17 +1842,23 @@ function toggleSearchOption(optionKey) {
 async function performSearch(direction = 0, { reveal = true } = {}) {
   if (!searchAddon || !hasValidSearchKeyword()) return;
   const token = ++searchUiToken;
+  if (reveal) searchRevealToken = token;
   searchResultsPending.value = true;
   searchError.value = '';
+  const canReveal = () => reveal && token === searchUiToken && props.active && searchVisible.value
+    && !!searchBarRef.value?.contains(document.activeElement);
+  const keyword = searchText.value;
+  const options = {
+    caseSensitive: searchOptions.value.matchCase,
+    regex: searchOptions.value.regex,
+    wholeWord: searchOptions.value.wholeWord,
+    decorations: searchDecorations,
+    reveal: canReveal,
+  };
   try {
-    const result = await searchAddon.find(searchText.value, {
-      caseSensitive: searchOptions.value.matchCase,
-      regex: searchOptions.value.regex,
-      wholeWord: searchOptions.value.wholeWord,
-      decorations: searchDecorations,
-      reveal: () => reveal && props.active && searchVisible.value
-        && !!searchBarRef.value?.contains(document.activeElement),
-    }, direction);
+    let result = await searchAddon.find(keyword, options, direction);
+    // A resize can cancel the worker query while the search bar still owns focus.
+    while (!result && canReveal()) result = await searchAddon.find(keyword, options, direction);
     if (token !== searchUiToken || !searchVisible.value) return;
     if (!result) { scheduleSearchRefresh(); return; }
     searchMatchCount.value = result.count;
@@ -1857,6 +1869,8 @@ async function performSearch(direction = 0, { reveal = true } = {}) {
     if (token !== searchUiToken) return;
     resetSearchStats();
     searchError.value = error.message === 'invalid-regex' ? '正则无效' : error.message;
+  } finally {
+    if (searchRevealToken === token) searchRevealToken = null;
   }
 }
 function findNext() { cancelSearchInputDebounce(); void performSearch(1); }
@@ -1954,18 +1968,6 @@ function handleKeydown(e) {
     e.preventDefault();
     e.stopPropagation();
     void handleCopy();
-    return;
-  }
-
-  if (searchVisible.value && searchInputActive && e.shiftKey && (e.key === 'j' || e.key === 'J')) {
-    e.preventDefault();
-    findPrev();
-    return;
-  }
-
-  if (searchVisible.value && searchInputActive && e.shiftKey && (e.key === 'k' || e.key === 'K')) {
-    e.preventDefault();
-    findNext();
     return;
   }
 

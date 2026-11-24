@@ -23,6 +23,7 @@ export class TerminalSearch {
     this.generation = 0;
     this.dirty = 0;
     this.matches = new Uint32Array();
+    this.resultQuery = null;
     this.current = -1;
     this.disposables = [];
     this.decorations = [];
@@ -64,8 +65,13 @@ export class TerminalSearch {
     this.reset ||= full;
     this.revision++;
     this.key = null;
-    if (full) { this.generation++; this.cancelQuery(); }
-    else if (this.pending) this.pending.dirty = Math.min(this.pending.dirty, this.dirty);
+    if (full) {
+      this.resultQuery = null;
+      this.generation++;
+      this.cancelQuery();
+    } else if (this.pending) {
+      this.pending.dirty = Math.min(this.pending.dirty, this.dirty);
+    }
     this.clearHighlights();
     this.trackTrim();
     if (this.worker) this.scheduleSync();
@@ -190,7 +196,8 @@ export class TerminalSearch {
 
   async find(term, options, direction = 0) {
     const request = ++this.id;
-    const key = JSON.stringify([term, options.caseSensitive, options.regex, options.wholeWord, this.revision]);
+    const query = JSON.stringify([term, options.caseSensitive, options.regex, options.wholeWord]);
+    const key = `${query}:${this.revision}`;
     if (this.key !== key) {
       this.cancelQuery();
       await this.synchronize();
@@ -204,15 +211,22 @@ export class TerminalSearch {
       });
       if (!response || request !== this.id) return null;
       const { matches, revision } = response;
+      const previousIndex = this.current * 4;
+      const previousRow = this.matches[previousIndex];
+      const fromCurrentMatch = this.resultQuery === query && this.current >= 0 && previousRow >= this.origin;
+      const selection = fromCurrentMatch ? null : this.term.getSelectionPosition()?.start;
+      const startRow = fromCurrentMatch ? previousRow : (selection?.y ?? this.buffer.viewportY) + this.origin;
+      const startOffset = fromCurrentMatch ? this.matches[previousIndex + 1] : selection?.x ?? 0;
       this.matches = matches;
-      this.key = JSON.stringify([term, options.caseSensitive, options.regex, options.wholeWord, revision]);
-      const selection = this.term.getSelectionPosition()?.start;
-      const startRow = (selection?.y ?? this.buffer.viewportY) + this.origin;
-      const startColumn = selection?.x ?? 0;
+      this.resultQuery = query;
+      this.key = `${query}:${revision}`;
       this.current = this.lowerBound(startRow);
-      // Keep the selected match when refreshing an existing query.
-      while (this.current < matches.length / 4 && matches[this.current * 4] === startRow
-        && this.coordinate(this.current).col < startColumn) this.current++;
+      // Refresh at the current match. Navigation must move past it even when output invalidated the cache.
+      while (this.current < matches.length / 4 && matches[this.current * 4] === startRow) {
+        const offset = fromCurrentMatch ? matches[this.current * 4 + 1] : this.coordinate(this.current).col;
+        if (offset >= startOffset && !(fromCurrentMatch && direction > 0 && offset === startOffset)) break;
+        this.current++;
+      }
       if (direction < 0) this.current--;
       if (this.current >= matches.length / 4) this.current = 0;
       if (this.current < 0) this.current = matches.length / 4 - 1;
@@ -236,7 +250,7 @@ export class TerminalSearch {
       } else this.term.clearSelection();
     }
     this.drawDecorations();
-    return { count, current: count ? this.current + 1 : 0, stale: this.key !== JSON.stringify([term, options.caseSensitive, options.regex, options.wholeWord, this.revision]) };
+    return { count, current: count ? this.current + 1 : 0, stale: this.key !== `${query}:${this.revision}` };
   }
 
   lowerBound(row) {
@@ -305,6 +319,7 @@ export class TerminalSearch {
     this.id++;
     this.cancelQuery();
     this.clearHighlights();
+    this.resultQuery = null;
     this.key = null;
     this.matches = new Uint32Array();
     this.current = -1;
