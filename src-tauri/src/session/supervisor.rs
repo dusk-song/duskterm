@@ -9,7 +9,7 @@ use crate::{
         FileEntry, SftpAppState, SftpLsPagedResult, SftpOpenTextFileResult, SftpSaveTextFileResult,
         SftpStreamBridge, SshConfig as SftpConfig,
     },
-    ssh::{SerialControlRequest, SerialControlResponse, SshConfig},
+    ssh::{self, SerialControlRequest, SerialControlResponse, SshConfig},
     storage::SharedStorageState,
     terminal_transfer::{TerminalTransferControl, TerminalTransferSelection},
     tunnel::{self, TunnelInfo, TunnelRequest, TunnelState},
@@ -226,6 +226,18 @@ impl SessionSupervisor {
 
     fn ssh_hostkey_decision(&self, session_id: &str) -> SharedHostkeyDecision {
         Self::hostkey_decision(&self.pending_ssh_hostkeys, session_id)
+    }
+
+    pub(crate) async fn connect_database_ssh(
+        &self,
+        app: AppHandle,
+        config: ssh::SshConfig,
+    ) -> Result<ssh::SharedTunnelSshConnection, String> {
+        let id = format!("redis-ssh-{}", uuid::Uuid::new_v4());
+        let pending = self.ssh_hostkey_decision(&id);
+        let result = ssh::connect_shared_ssh_runtime(app, pending, id.clone(), config, None).await;
+        self.pending_ssh_hostkeys.lock().unwrap().remove(&id);
+        result
     }
 
     fn sftp_hostkey_decision(&self, session_id: &str) -> SharedHostkeyDecision {

@@ -1,28 +1,24 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed } from 'vue';
 import { HelpCircle } from '@lucide/vue';
-import { useRedisStore, redisModeLabels } from '@/stores/redis';
-import { invokeCommand } from '@/utils/ipc';
+import { redisModeLabels } from '@/stores/redis';
 import { parseRedisInfo } from './redisInfo';
 import { formatRedisEndpoint } from './redisTopology';
-import { redisErrorMessage } from './redisRecovery';
+import { redisCapabilityRows } from './redisCapabilities';
 
 const props = defineProps({
   session: { type: Object, required: true },
   database: { type: Number, required: true },
   databases: { type: Object, default: null },
-  active: Boolean,
+  report: { type: String, default: null },
+  pending: Boolean,
+  error: { type: String, default: '' },
+  updatedAt: { type: Number, default: null },
 });
-const redis = useRedisStore();
-const report = shallowRef(null);
-const pending = ref(false);
-const error = ref('');
-const updatedAt = ref(null);
-let revision = 0;
-let loadedGeneration = -1;
 const mode = computed(() => props.session.config.redis?.mode ?? 'standalone');
-const fields = computed(() => new Map(parseRedisInfo(report.value ?? '').flatMap(section => section.rows.map(row => [row.name, row.value]))));
-const unavailable = computed(() => pending.value && report.value === null ? '读取中…' : '—');
+const fields = computed(() => new Map(parseRedisInfo(props.report ?? '').flatMap(section => section.rows.map(row => [row.name, row.value]))));
+const unavailable = computed(() => props.pending && props.report === null ? '读取中…' : '—');
+const updatedTime = computed(() => props.updatedAt && new Date(props.updatedAt).toLocaleTimeString('zh-CN', { hour12: false }));
 
 function field(name) {
   return fields.value.get(name) || unavailable.value;
@@ -38,7 +34,7 @@ function bytes(name) {
 }
 
 const metrics = computed(() => [
-  { label: 'Redis 版本', value: field('redis_version') },
+  { label: 'Redis 版本', value: fields.value.get('redis_version') || props.session.capabilities?.version || unavailable.value },
   { label: '已用内存', value: bytes('used_memory') },
   { label: '客户端连接', value: field('connected_clients') },
   { label: '每秒操作数', value: field('instantaneous_ops_per_sec') },
@@ -54,7 +50,7 @@ const connection = computed(() => {
     { label: '当前数据库', value: 'DB ' + props.database },
     { label: mode.value === 'cluster' ? '集群键数' : '当前库键数', value: count ?? '—' },
     { label: 'ACL 用户', value: config.username || 'default' },
-    { label: '传输方式', value: options.tls ? 'TLS 加密' : 'TCP' },
+    { label: '传输方式', value: (options.sshSessionId?.trim() ? 'SSH 转发' : '直接连接') + ' · ' + (options.tls ? 'TLS 加密' : 'TCP') },
     { label: '键分隔符', value: options.keySeparator === '' ? '不分组' : options.keySeparator ?? ':' },
   ];
   if (mode.value === 'sentinel') rows.push({ label: '监控服务', value: options.sentinelService || '—' });
@@ -75,44 +71,16 @@ const runtime = computed(() => {
     { label: '累计执行命令', value: field('total_commands_processed') },
   ];
 });
+const groups = computed(() => [
+  { title: '连接信息', rows: connection.value },
+  { title: '运行情况', rows: runtime.value },
+  ...(props.session.capabilities ? [{ title: '连接诊断', rows: redisCapabilityRows(props.session.capabilities) }] : []),
+]);
 
-async function refresh() {
-  if (!props.active || props.session.status !== 'connected') return;
-  const current = ++revision;
-  const generation = props.session.generation;
-  pending.value = true;
-  error.value = '';
-  try {
-    const raw = await invokeCommand('redis_info', { id: props.session.id, db: props.database, section: '' });
-    if (current !== revision || generation !== props.session.generation) return;
-    report.value = raw;
-    loadedGeneration = generation;
-    updatedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  } catch (cause) {
-    if (current !== revision || generation !== props.session.generation) return;
-    error.value = redisErrorMessage(cause);
-    redis.reportFailure(props.session.id, generation, cause);
-  } finally {
-    if (current === revision) pending.value = false;
-  }
-}
-
-watch([() => props.active, () => props.session.status, () => props.session.generation], ([active, status, generation]) => {
-  revision += 1;
-  pending.value = false;
-  if (generation !== loadedGeneration) {
-    report.value = null;
-    updatedAt.value = null;
-    error.value = '';
-  }
-  if (active && status === 'connected' && (loadedGeneration !== generation || report.value === null)) void refresh();
-}, { immediate: true });
-onBeforeUnmount(() => { revision += 1; });
-defineExpose({ refresh, pending });
 </script>
 
 <template>
-  <section class="redis-overview mx-auto w-full max-w-6xl px-4 py-5 text-xs" aria-label="Redis 连接概览">
+  <section class="redis-overview mx-auto w-full max-w-6xl px-4 py-5" aria-label="Redis 连接概览">
     <header class="mb-8 flex flex-wrap items-start justify-between gap-3">
       <div>
         <h2 class="text-base font-semibold tracking-wide">连接概览</h2>
@@ -121,23 +89,23 @@ defineExpose({ refresh, pending });
           <span>从左侧选择一个键，查看或编辑其中的数据。</span>
         </p>
       </div>
-      <p v-if="updatedAt" class="pt-1 text-muted-foreground">{{ session.status !== 'connected' ? '上次查询' : pending ? '更新中…' : '查询于' }} {{ updatedAt }}</p>
+      <p v-if="updatedTime" class="pt-1 text-xs text-muted-foreground">{{ session.status !== 'connected' ? '上次查询' : pending ? '更新中…' : '查询于' }} {{ updatedTime }}</p>
     </header>
 
     <div class="redis-overview-metrics mb-9 grid gap-x-8 gap-y-6 border-b border-border pb-7" aria-label="运行指标">
       <div v-for="item in metrics" :key="item.label" class="min-w-0">
         <p class="mb-3 text-muted-foreground">{{ item.label }}</p>
-        <p class="break-words font-mono text-sm font-medium leading-6">{{ item.value }}</p>
+        <p class="break-words font-mono font-medium leading-6">{{ item.value }}</p>
       </div>
     </div>
 
     <div class="redis-overview-groups grid gap-x-12 gap-y-9">
-      <section v-for="group in [{ title: '连接信息', rows: connection }, { title: '运行情况', rows: runtime }]" :key="group.title" class="min-w-0">
+      <section v-for="group in groups" :key="group.title" :aria-label="group.title" class="min-w-0">
         <h3 class="mb-5 font-semibold">{{ group.title }}</h3>
         <dl class="grid gap-4">
           <div v-for="item in group.rows" :key="item.label" class="grid grid-cols-[6rem_minmax(0,1fr)] items-baseline gap-4 leading-6">
             <dt class="text-muted-foreground">{{ item.label }}</dt>
-            <dd class="min-w-0 break-all font-mono">{{ item.value }}</dd>
+            <dd class="min-w-0 break-all font-mono" :class="{ 'text-destructive': item.error }">{{ item.value }}</dd>
           </div>
         </dl>
       </section>

@@ -1,4 +1,4 @@
-use super::{redis_error, write::WriteHistory, Endpoint, Mode, Passwords};
+use super::{redis_error, ssh_transport::SshTransport, write::WriteHistory, Endpoint, Mode, Passwords};
 use crate::storage::SessionConfig;
 use ::redis::{
     aio::{ConnectionLike, MultiplexedConnection},
@@ -93,6 +93,7 @@ pub(super) struct Access {
     password: Option<Zeroizing<String>>,
     tls: bool,
     timeout: Duration,
+    ssh: Option<SshTransport>,
 }
 
 #[derive(serde::Serialize)]
@@ -128,9 +129,12 @@ impl Access {
 
     async fn connect(&self, endpoint: &Endpoint, db: u32) -> RedisResult<MultiplexedConnection> {
         let client = Client::open(self.endpoint(endpoint, db)?)?;
-        let config = AsyncConnectionConfig::new()
+        let mut config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(self.timeout))
             .set_response_timeout(Some(Duration::from_secs(6)));
+        if let Some(ssh) = &self.ssh {
+            config = config.set_dns_resolver(ssh.clone());
+        }
         client
             .get_multiplexed_async_connection_with_config(&config)
             .await
@@ -174,7 +178,7 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn new(profile: SessionConfig, passwords: Passwords) -> Self {
+    pub(super) fn new(profile: SessionConfig, passwords: Passwords, ssh: Option<SshTransport>) -> Self {
         let options = profile.redis.clone().unwrap_or_default();
         let timeout = Duration::from_secs(profile.connect_timeout.unwrap_or(5).clamp(1, 30));
         let data = Arc::new(Access {
@@ -182,12 +186,14 @@ impl Runtime {
             password: passwords.data,
             tls: options.tls,
             timeout,
+            ssh: ssh.clone(),
         });
         let sentinel = Access {
             username: options.sentinel_username,
             password: passwords.sentinel,
             tls: options.sentinel_tls,
             timeout,
+            ssh,
         };
         let mut seeds = vec![Endpoint {
             host: profile.host.clone(),
@@ -230,6 +236,9 @@ impl Runtime {
         let _drained = self.requests.acquire_many(SESSION_REQUESTS).await;
         self.browse.lock().await.take();
         self.console.lock().await.take();
+        if let Some(ssh) = &self.data.ssh {
+            ssh.close().await;
+        }
     }
 
     async fn discover_primary(&self) -> Result<Endpoint, String> {
@@ -354,13 +363,15 @@ impl Runtime {
             .map(|seed| self.data.endpoint(seed, 0))
             .collect::<RedisResult<Vec<_>>>()
             .map_err(redis_error)?;
-        let client = ClusterClient::builder(seeds)
+        let mut builder = ClusterClient::builder(seeds)
             .retries(0)
             .connection_timeout(self.data.timeout)
             .response_timeout(Duration::from_secs(6))
-            .overall_response_timeout(Some(Duration::from_secs(8)))
-            .build()
-            .map_err(redis_error)?;
+            .overall_response_timeout(Some(Duration::from_secs(8)));
+        if let Some(ssh) = &self.data.ssh {
+            builder = builder.async_dns_resolver(ssh.clone());
+        }
+        let client = builder.build().map_err(redis_error)?;
         let connection = tokio::time::timeout(self.data.timeout, client.get_async_connection())
             .await
             .map_err(|_| "Redis 网络连接失败，集群拓扑发现超时")?
@@ -390,6 +401,26 @@ impl Runtime {
         self.connection_target(db, console)
             .await
             .map(|(connection, _)| connection)
+    }
+
+    pub(super) async fn write_connection(
+        &self,
+        db: u32,
+        console: bool,
+        expected_primary: Option<&Endpoint>,
+    ) -> Result<Connection, String> {
+        if self.read_only() {
+            return Err("当前 Redis 会话为只读".into());
+        }
+        let (connection, primary) = self.connection_target(db, console).await?;
+        if self.mode == Mode::Sentinel && primary.as_ref() != expected_primary {
+            return Err("Redis 网络连接失败，哨兵主节点已变化，请重连后重新确认写入".into());
+        }
+        Ok(connection)
+    }
+
+    pub(super) fn read_only(&self) -> bool {
+        self.profile.redis.as_ref().is_some_and(|options| options.read_only)
     }
 
     pub(super) async fn connection_target(

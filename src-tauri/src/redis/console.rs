@@ -46,14 +46,17 @@ pub async fn redis_console(
     db: u32,
     args: Vec<String>,
     operation_id: Option<String>,
-) -> Result<String, String> {
+    expected_primary: Option<super::Endpoint>,
+) -> Result<String, write::CommandError> {
     let (verb, writes) = validate(&args)?;
     let runtime = state.session(&id).await?;
     if writes {
         let operation_id =
             write::operation_id(operation_id.as_deref().ok_or("请先确认执行 Redis 写命令")?)?;
         return runtime.writes.execute(operation_id, async {
-            let mut connection = runtime.connection(db, true).await?;
+            let mut connection = runtime
+                .write_connection(db, true, expected_primary.as_ref())
+                .await?;
             let result = if verb == "SET" {
                 // SET must not turn a potentially large collection into a string.
                 Script::new("local kind = redis.call('TYPE', KEYS[1]).ok; if kind ~= 'none' and kind ~= 'string' then return redis.error_reply('WRONGTYPE SET expects a string') end; return redis.call('SET', KEYS[1], ARGV[1])")

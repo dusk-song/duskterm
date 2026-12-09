@@ -1,9 +1,15 @@
+pub(crate) mod batch;
 mod connection;
 pub(crate) mod console;
 pub(crate) mod data;
+pub(crate) mod inspect;
+mod ssh_transport;
 mod write;
 
-use crate::storage::{load_session_record, save_session_record, SessionConfig, SharedStorageState};
+use crate::{
+    session::supervisor::SessionSupervisor,
+    storage::{load_session_record, save_session_record, SessionConfig, SharedStorageState},
+};
 use connection::Runtime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,7 +20,7 @@ use std::{
         Arc,
     },
 };
-use tauri::State;
+use tauri::{AppHandle, State};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -57,8 +63,16 @@ pub struct ProfileOptions {
     pub sentinel_username: String,
     pub sentinel_tls: bool,
     pub sentinel_password_saved: bool,
+    pub read_only: bool,
+    pub ssh_session_id: Option<String>,
     #[serde(default = "default_key_separator")]
     pub key_separator: String,
+}
+
+impl ProfileOptions {
+    fn forwarding_session_id(&self) -> Option<&str> {
+        self.ssh_session_id.as_deref().filter(|id| !id.trim().is_empty())
+    }
 }
 
 fn default_key_separator() -> String {
@@ -484,6 +498,9 @@ fn redis_error(error: ::redis::RedisError) -> String {
     if error.is_timeout() {
         return "Redis 请求超时".into();
     }
+    if error.kind() == ::redis::ErrorKind::AuthenticationFailed {
+        return "Redis 认证失败，请检查用户和密码".into();
+    }
     match error.code() {
         Some("NOAUTH" | "WRONGPASS") => "Redis 认证失败，请检查用户和密码".into(),
         Some("NOPERM") => "当前 Redis 用户没有执行此操作的权限".into(),
@@ -499,7 +516,12 @@ fn redis_error(error: ::redis::RedisError) -> String {
         _ if error.is_io_error()
             || error.kind() == ::redis::ErrorKind::ClusterConnectionNotFound =>
         {
-            "Redis 网络连接失败，请检查地址、TLS 和连接状态".into()
+            let reason = error.to_string().to_ascii_lowercase();
+            if ["certificate", "tls", "peer sent no certificates"].iter().any(|label| reason.contains(label)) {
+                "Redis TLS 连接失败，请检查证书信任、服务器名称和 TLS 配置".into()
+            } else {
+                "Redis 网络连接失败，请检查地址、端口和连接状态".into()
+            }
         }
         Some("ERR")
             if error
@@ -515,9 +537,11 @@ fn redis_error(error: ::redis::RedisError) -> String {
 #[derive(Serialize)]
 pub struct ConnectionHealth {
     primary: Option<Endpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<inspect::Capabilities>,
 }
 
-async fn probe(runtime: &Runtime, db: u32) -> Result<ConnectionHealth, String> {
+async fn probe(runtime: &Runtime, db: u32, diagnostics: bool) -> Result<ConnectionHealth, String> {
     let (mut connection, primary) = runtime.connection_target(db, false).await?;
     ::redis::cmd("PING")
         .query_async::<String>(&mut connection)
@@ -526,18 +550,25 @@ async fn probe(runtime: &Runtime, db: u32) -> Result<ConnectionHealth, String> {
     if runtime.closed.load(Ordering::Acquire) {
         return Err("Redis 会话已关闭".into());
     }
-    Ok(ConnectionHealth { primary })
+    let capabilities = if diagnostics {
+        Some(inspect::capabilities(&mut connection, runtime.read_only()).await)
+    } else {
+        None
+    };
+    Ok(ConnectionHealth { primary, capabilities })
 }
 
 #[tauri::command]
 pub async fn redis_test_profile(
+    app: AppHandle,
+    supervisor: State<'_, SessionSupervisor>,
     storage: State<'_, SharedStorageState>,
     config: SessionConfig,
     password: Option<String>,
     forget_password: bool,
     sentinel_password: Option<String>,
     forget_sentinel_password: Option<bool>,
-) -> Result<(), String> {
+) -> Result<ConnectionHealth, String> {
     validate_profile(&config)?;
     let update = PasswordUpdate::new(
         password,
@@ -547,7 +578,7 @@ pub async fn redis_test_profile(
     );
     update.validate(&config)?;
     let storage = storage.inner().clone();
-    let runtime = tauri::async_runtime::spawn_blocking(move || {
+    let (config, passwords, ssh_config) = tauri::async_runtime::spawn_blocking(move || {
         let saved = {
             let storage = storage.lock().map_err(|_| "无法访问会话存储")?;
             load_session_record(&storage, &config.id).ok()
@@ -556,20 +587,27 @@ pub async fn redis_test_profile(
             .as_ref()
             .filter(|saved| is_redis_profile(saved) && same_endpoint(saved, &config));
         let passwords = update.resolve(saved)?;
-        Ok::<_, String>(Runtime::new(config, passwords))
+        let ssh_config = ssh_transport::load_config(&storage, &config)?;
+        Ok::<_, String>((config, passwords, ssh_config))
     })
     .await
     .map_err(|_| "读取 Redis 会话失败")??;
+    let transport = ssh_transport::SshTransport::open(app, &supervisor, ssh_config).await?;
+    let runtime = Runtime::new(config, passwords, transport);
     let db = runtime
         .profile
         .redis
         .as_ref()
         .map_or(0, |options| options.db);
-    probe(&runtime, db).await.map(|_| ())
+    let result = probe(&runtime, db, true).await;
+    runtime.close().await;
+    result
 }
 
 #[tauri::command]
 pub async fn redis_connect(
+    app: AppHandle,
+    supervisor: State<'_, SessionSupervisor>,
     state: State<'_, RedisState>,
     storage: State<'_, SharedStorageState>,
     id: String,
@@ -579,40 +617,51 @@ pub async fn redis_connect(
     uuid::Uuid::parse_str(&id).map_err(|_| "Redis 面板 ID 无效")?;
     let pending = state.begin_connect(&id)?;
     let storage = storage.inner().clone();
-    let runtime = Arc::new(
+    let (config, passwords, ssh_config) =
         tauri::async_runtime::spawn_blocking(move || {
             let config = {
                 let storage = storage.lock().map_err(|_| "无法访问会话存储")?;
                 load_session_record(&storage, &profile_id)?
             };
             validate_profile(&config)?;
-            if !is_redis_profile(&endpoint) || !same_endpoint(&config, &endpoint) {
+            if !is_redis_profile(&endpoint)
+                || !same_endpoint(&config, &endpoint)
+                || config.redis.as_ref().and_then(ProfileOptions::forwarding_session_id)
+                    != endpoint.redis.as_ref().and_then(ProfileOptions::forwarding_session_id)
+            {
                 return Err("Redis 连接模式、节点地址或认证配置已修改，请从会话树重新打开".into());
             }
             let passwords = read_passwords(&config)?;
-            Ok::<_, String>(Runtime::new(config, passwords))
+            let ssh_config = ssh_transport::load_config(&storage, &config)?;
+            Ok::<_, String>((config, passwords, ssh_config))
         })
         .await
-        .map_err(|_| "读取 Redis 会话失败")??,
-    );
-    let lease = runtime.acquire()?;
-    {
+        .map_err(|_| "读取 Redis 会话失败")??;
+    let transport = ssh_transport::SshTransport::open(app, &supervisor, ssh_config).await?;
+    let runtime = Arc::new(Runtime::new(config, passwords, transport));
+    let registered = {
         let mut sessions = state.sessions.lock().await;
         if pending.cancelled.load(Ordering::Acquire) || state.shutting_down.load(Ordering::Acquire)
         {
-            return Err("Redis 会话已关闭".into());
+            Err("Redis 会话已关闭")
+        } else if sessions.contains_key(&id) {
+            Err("Redis 会话无法重复连接")
+        } else {
+            sessions.insert(id.clone(), runtime.clone());
+            Ok(())
         }
-        if sessions.contains_key(&id) {
-            return Err("Redis 会话无法重复连接".into());
-        }
-        sessions.insert(id.clone(), runtime.clone());
+    };
+    if let Err(error) = registered {
+        runtime.close().await;
+        return Err(error.into());
     }
+    let lease = runtime.acquire()?;
     let db = runtime
         .profile
         .redis
         .as_ref()
         .map_or(0, |options| options.db);
-    let result = probe(&lease, db).await;
+    let result = probe(&lease, db, true).await;
     drop(lease);
     if result.is_err() {
         runtime.close().await;
@@ -655,5 +704,5 @@ pub async fn redis_ping(
     db: u32,
 ) -> Result<ConnectionHealth, String> {
     let runtime = state.session(&id).await?;
-    probe(&runtime, db).await
+    probe(&runtime, db, false).await
 }

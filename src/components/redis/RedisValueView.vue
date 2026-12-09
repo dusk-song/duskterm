@@ -8,7 +8,12 @@ import { toast } from '@/composables/useToast';
 import { invokeCommand } from '@/utils/ipc';
 import { decodeBytes, decodeText, decompressGzip, formatJson, hex } from './redisBytes';
 
-const props = defineProps({ value: { type: Object, required: true }, hideSize: Boolean, fill: Boolean });
+const props = defineProps({
+  value: { type: Object, required: true },
+  label: { type: String, default: '值' },
+  hideSize: Boolean,
+  fill: Boolean,
+});
 const mode = defineModel({ type: String, default: 'auto' });
 const modes = [
   ['auto', '自动'], ['utf8', 'UTF-8'], ['json', 'JSON'], ['hex', '十六进制'],
@@ -85,7 +90,7 @@ watch([() => props.value, mode], async ([value, format], [previousValue, previou
 async function copyPreview() {
   try {
     await navigator.clipboard.writeText(content.value);
-    toast.success('已复制 Redis 值');
+    toast.success('已复制 Redis ' + props.label);
   } catch {
     const selection = window.getSelection();
     if (!previewRef.value || !selection) {
@@ -103,15 +108,16 @@ async function copyPreview() {
 
 <template>
   <section class="min-w-0 gap-2" :class="fill ? 'flex min-h-0 flex-1 flex-col' : 'grid'">
-    <div class="flex shrink-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
-      <span class="mr-auto font-semibold text-foreground">值</span>
-      <span v-if="!hideSize">{{ value.length }} B</span>
-      <SettingsSelect item-class="text-xs" v-model="mode" aria-label="查看方式" class="!w-32" :options="modes" />
-      <TooltipHint text="复制值">
-        <Button variant="ghost" size="icon-sm" aria-label="复制值" :disabled="pending" @click="copyPreview"><Copy /></Button>
+    <div class="flex shrink-0 flex-wrap items-center gap-2 text-muted-foreground">
+      <span class="mr-auto font-semibold text-foreground">{{ props.label }}</span>
+      <span v-if="!hideSize" class="text-xs">{{ value.length }} B</span>
+      <SettingsSelect item-class="text-sm" v-model="mode" aria-label="查看方式" class="!w-32" :options="modes" />
+      <TooltipHint :text="'复制' + props.label">
+        <Button variant="secondary" size="icon-lg" class="[&_svg:not([class*=size-])]:size-4"
+          :aria-label="'复制' + props.label" :disabled="pending" @click="copyPreview"><Copy /></Button>
       </TooltipHint>
     </div>
-    <pre ref="previewRef" class="min-w-0 overflow-auto rounded-lg border border-border bg-[var(--app-input-bg)] p-3 font-mono text-xs leading-relaxed"
+    <pre ref="previewRef" class="min-w-0 overflow-auto rounded-lg border border-border bg-[var(--app-input-bg)] p-3 font-mono leading-relaxed"
       :class="[fill ? 'min-h-0 flex-1' : 'min-h-32 max-h-[46vh]', hexMode ? 'whitespace-pre' : 'whitespace-pre-wrap break-all']"><template v-if="jsonParts"><template v-for="(part, i) in jsonParts" :key="i"><span v-if="part.tone" :data-tone="part.tone">{{ part.text }}</span><template v-else>{{ part.text }}</template></template></template><template v-else>{{ content || '（空值）' }}</template></pre>
     <p role="status" class="shrink-0 text-xs" :class="warning ? 'text-destructive' : 'text-muted-foreground'">{{ pending ? '解析中…' : '当前视图 · ' + label }}</p>
   </section>

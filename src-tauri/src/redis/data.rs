@@ -8,8 +8,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-const MAX_KEY: usize = 8_192;
-const MAX_VALUE: usize = 65_536;
+pub(super) const MAX_KEY: usize = 8_192;
+pub(super) const MAX_VALUE: usize = 65_536;
 const MAX_INFO_PREVIEW: usize = 128 * 1024;
 const SCAN: &str = include_str!("scan.lua");
 const DETAIL: &str = include_str!("detail.lua");
@@ -17,13 +17,13 @@ const MUTATE: &str = include_str!("mutate.lua");
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Bytes {
+pub(super) struct Bytes {
     base64: String,
     length: usize,
 }
 
 impl Bytes {
-    fn new(value: Vec<u8>, length: usize) -> Self {
+    pub(super) fn new(value: Vec<u8>, length: usize) -> Self {
         Self {
             base64: STANDARD.encode(value),
             length,
@@ -31,7 +31,7 @@ impl Bytes {
     }
 }
 
-fn bytes(encoded: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(super) fn bytes(encoded: &str, limit: usize) -> Result<Vec<u8>, String> {
     if encoded.len() > limit.div_ceil(3) * 4 {
         return Err("字节数据超出操作上限".into());
     }
@@ -266,7 +266,7 @@ pub async fn redis_scan(
     if pattern.len() > 1024
         || !matches!(
             kind.as_str(),
-            "" | "string" | "hash" | "list" | "set" | "zset"
+            "" | "string" | "hash" | "list" | "set" | "zset" | "stream" | "json" | "bitmap" | "timeseries" | "vectorset"
         )
     {
         return Err("键名筛选条件无效".into());
@@ -338,9 +338,16 @@ pub async fn redis_detail(
     db: u32,
     key: String,
     start: String,
+    member_pattern: Option<String>,
+    metadata_only: Option<bool>,
 ) -> Result<Detail, String> {
     let key = bytes(&key, MAX_KEY)?;
     let start = cursor(&start)?;
+    let member_pattern = member_pattern.unwrap_or_default();
+    let metadata_only = metadata_only.unwrap_or(false);
+    if member_pattern.len() > 1024 {
+        return Err("成员匹配模式超出上限".into());
+    }
     let runtime = state.session(&id).await?;
     let (mut connection, primary) = runtime.connection_target(db, false).await?;
     type Row = (Vec<u8>, usize, Vec<u8>, usize, String);
@@ -348,13 +355,15 @@ pub async fn redis_detail(
     let (kind, ttl_ms, size, next_cursor, value, entries): DetailReply = Script::new(DETAIL)
         .key(key)
         .arg(start)
+        .arg(&member_pattern)
+        .arg(u8::from(metadata_only))
         .invoke_async(&mut connection)
         .await
         .map_err(redis_error)?;
     let indexed = kind == "list";
     let offset = start.parse::<u64>().unwrap_or_default();
     Ok(Detail {
-        value: (kind == "string").then(|| Bytes::new(value, size)),
+        value: (!metadata_only && kind == "string").then(|| Bytes::new(value, size)),
         kind,
         ttl_ms,
         size,
@@ -387,6 +396,8 @@ pub struct Mutation {
     score: Option<f64>,
     expected_score: Option<f64>,
     index: Option<u64>,
+    move_to: Option<u64>,
+    expected_neighbor: Option<String>,
     rename_to: Option<String>,
     ttl_ms: Option<u64>,
     operation_id: Option<String>,
@@ -415,22 +426,17 @@ pub async fn redis_mutate(
     id: String,
     db: u32,
     change: Mutation,
-) -> Result<(), String> {
-    if change.operation_id.is_none() {
-        return Err("Redis 写入缺少操作标识".into());
-    }
-    apply_mutation(&state, &id, db, change).await
-}
-
-async fn apply_mutation(
-    state: &RedisState,
-    id: &str,
-    db: u32,
-    change: Mutation,
-) -> Result<(), String> {
+    expected_primary: Option<super::Endpoint>,
+) -> Result<(), write::CommandError> {
+    let operation = write::operation_id(
+        change
+            .operation_id
+            .as_deref()
+            .ok_or("Redis 写入缺少操作标识")?,
+    )?;
     if !matches!(
         change.action.as_str(),
-        "create" | "metadata" | "string" | "add" | "update" | "remove" | "delete"
+        "create" | "metadata" | "string" | "add" | "update" | "remove" | "delete" | "move"
     ) || !matches!(
         change.kind.as_str(),
         "string" | "hash" | "list" | "set" | "zset"
@@ -447,7 +453,7 @@ async fn apply_mutation(
                 || change.kind != "string"
                 || !matches!(change.action.as_str(), "create" | "string"))
         || change.ttl_ms.is_some_and(|ttl| ttl > 31_536_000_000_000)
-        || matches!(change.action.as_str(), "string" | "update" | "remove")
+        || matches!(change.action.as_str(), "string" | "update" | "remove" | "move")
             && change.expected.is_none()
         || change.kind == "list"
             && matches!(change.action.as_str(), "update" | "remove")
@@ -461,13 +467,29 @@ async fn apply_mutation(
     {
         return Err("Redis 修改参数无效或超出上限".into());
     }
+    if change.action == "move" {
+        let adjacent = change.index.zip(change.move_to).is_some_and(|(index, target)| {
+            index <= u32::MAX.into()
+                && target <= u32::MAX.into()
+                && index.abs_diff(target) == 1
+                && change.expected_size.is_some_and(|len| index.max(target) < len)
+        });
+        if change.kind != "list"
+            || !adjacent
+            || change.expected_neighbor.is_none()
+            || change.rename_to.is_some()
+            || change.ttl_ms.is_some()
+        {
+            return Err("List 移动需要同一键内的两个相邻索引和完整元素快照".into());
+        }
+    }
     let key = bytes(&change.key, MAX_KEY)?;
     let renamed = change
         .rename_to
         .as_deref()
         .map(|value| bytes(value, MAX_KEY))
         .transpose()?;
-    let runtime = state.session(id).await?;
+    let runtime = state.session(&id).await?;
     if runtime.mode == Mode::Cluster
         && renamed
             .as_ref()
@@ -491,16 +513,18 @@ async fn apply_mutation(
         Some(encoded) => bytes(&encoded, MAX_VALUE)?,
         None => change.value.unwrap_or_default().into_bytes(),
     };
-    let operation = change
-        .operation_id
+    let neighbor = change
+        .expected_neighbor
         .as_deref()
-        .map(write::operation_id)
+        .map(|value| bytes(value, MAX_VALUE))
         .transpose()?
-        .unwrap_or_else(uuid::Uuid::new_v4);
+        .unwrap_or_default();
     runtime
         .writes
         .execute(operation, async {
-            let mut connection = runtime.connection(db, false).await?;
+            let mut connection = runtime
+                .write_connection(db, false, expected_primary.as_ref())
+                .await?;
             let response = Script::new(MUTATE)
                 .key(&key)
                 .key(renamed.as_ref().unwrap_or(&key))
@@ -520,13 +544,15 @@ async fn apply_mutation(
                         .map_or(-1, |size| i64::try_from(size).unwrap_or(i64::MAX)),
                 )
                 .arg(u8::from(change.expected.is_some()))
+                .arg(change.move_to.unwrap_or_default())
+                .arg(neighbor)
                 .invoke_async::<String>(&mut connection)
                 .await;
-            match response {
-                Ok(status) if status == "ok" => Ok(status),
-                Ok(status) if status == "uncertain" => Err(write::UNKNOWN.into()),
-                Ok(_) => Err("键或成员已变化，或目标已经存在，请刷新确认后再操作".into()),
-                Err(error) => Err(write::error(error)),
+            let status = response.map_err(write::error)?;
+            match status.as_str() {
+                "ok" => Ok(status),
+                "conflict" => Err("键或成员已变化，或目标已经存在，请刷新确认后再操作".into()),
+                _ => Err(write::CommandError::unknown()),
             }
         })
         .await

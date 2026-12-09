@@ -1,11 +1,49 @@
+use serde::Serialize;
 use std::{collections::VecDeque, future::Future};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub(super) const UNKNOWN: &str = "Redis 写入结果未知，请刷新核实后再重试";
 const HISTORY_LIMIT: usize = 128;
 
-type Outcome = Result<String, String>;
+#[derive(Clone, Serialize)]
+pub struct CommandError {
+    code: &'static str,
+    message: String,
+}
+
+impl CommandError {
+    pub(super) fn unknown() -> Self {
+        Self {
+            code: "write_unknown",
+            message: "Redis 写入结果未知，请刷新核实后再重试".into(),
+        }
+    }
+
+    pub(super) fn is_unknown(&self) -> bool {
+        self.code == "write_unknown"
+    }
+
+    pub(super) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl From<String> for CommandError {
+    fn from(message: String) -> Self {
+        Self {
+            code: "command_rejected",
+            message,
+        }
+    }
+}
+
+impl From<&str> for CommandError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+type Outcome = Result<String, CommandError>;
 
 #[derive(Default)]
 pub(super) struct WriteHistory(Mutex<VecDeque<(Uuid, Outcome)>>);
@@ -24,7 +62,7 @@ impl WriteHistory {
             history.pop_front();
         }
         // Cancellation may happen after Redis received the command.
-        history.push_back((operation_id, Err(UNKNOWN.into())));
+        history.push_back((operation_id, Err(CommandError::unknown())));
         let outcome = write.await;
         history
             .back_mut()
@@ -38,13 +76,13 @@ pub(super) fn operation_id(value: &str) -> Result<Uuid, String> {
     Uuid::parse_str(value).map_err(|_| "Redis 写入操作标识无效".into())
 }
 
-pub(super) fn error(error: ::redis::RedisError) -> String {
+pub(super) fn error(error: ::redis::RedisError) -> CommandError {
     if error.is_timeout()
         || error.is_io_error()
         || error.kind() == ::redis::ErrorKind::ClusterConnectionNotFound
     {
-        UNKNOWN.into()
+        CommandError::unknown()
     } else {
-        super::redis_error(error)
+        super::redis_error(error).into()
     }
 }

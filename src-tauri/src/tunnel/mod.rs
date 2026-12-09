@@ -334,7 +334,18 @@ fn load_saved_tunnel_launch(
         allow_public_bind: Some(config.allow_public_bind),
     };
 
-    let ssh_config = ssh::SshConfig {
+    let server_alive_interval = Some(config.server_alive_interval);
+    Ok(SavedTunnelLaunch {
+        request,
+        ssh_config: saved_ssh_config(session, server_alive_interval),
+    })
+}
+
+pub(crate) fn saved_ssh_config(
+    session: storage::SessionConfig,
+    keep_alive_interval: Option<u64>,
+) -> ssh::SshConfig {
+    ssh::SshConfig {
         protocol: Some("ssh".to_string()),
         host: session.host,
         port: session.port,
@@ -343,7 +354,7 @@ fn load_saved_tunnel_launch(
         private_key_path: session.private_key_path,
         passphrase: session.passphrase,
         connect_timeout: session.connect_timeout,
-        keep_alive_interval: Some(config.server_alive_interval),
+        keep_alive_interval,
         term_type: None,
         encoding: None,
         login_script: session.login_script,
@@ -368,12 +379,7 @@ fn load_saved_tunnel_launch(
         local_working_directory: None,
         initial_cols: None,
         initial_rows: None,
-    };
-
-    Ok(SavedTunnelLaunch {
-        request,
-        ssh_config,
-    })
+    }
 }
 
 fn build_direct_ssh_config(request: &TunnelRequest) -> ssh::SshConfig {
@@ -508,7 +514,7 @@ async fn is_shared_session_closed(shared_session_slot: &SharedSshSessionSlot) ->
     session.is_closed()
 }
 
-async fn proxy_stream_to_ssh(
+pub(crate) async fn proxy_stream_to_ssh(
     inbound: TcpStream,
     shared_session_slot: SharedSshSessionSlot,
     target_host: String,

@@ -1,6 +1,7 @@
 local key = KEYS[1]
 local kind = redis.call('TYPE', key).ok
 local start = ARGV[1]
+local pattern = ARGV[2]
 local page = 32
 local ttl = redis.call('PTTL', key)
 local size = 0
@@ -10,20 +11,34 @@ local entries = {}
 local function row(field, data, score, limit)
     return {string.sub(field, 1, limit), #field, string.sub(data, 1, limit), #data, score or ''}
 end
+if ARGV[3] == '1' then
+    if kind == 'ReJSON-RL' then kind = 'json'
+    elseif kind == 'TSDB-TYPE' then kind = 'timeseries' end
+    return {kind, ttl, size, next_cursor, value, entries}
+end
 if kind == 'string' then
     size = redis.call('STRLEN', key)
     value = redis.call('GETRANGE', key, 0, 65535)
-elseif kind == 'hash' or kind == 'set' then
-    local result = redis.call(kind == 'hash' and 'HSCAN' or 'SSCAN', key, start, 'COUNT', page)
-    size = redis.call(kind == 'hash' and 'HLEN' or 'SCARD', key)
+elseif kind == 'hash' or kind == 'set' or (kind == 'zset' and pattern ~= '') then
+    local commands = { hash = {'HSCAN', 'HLEN'}, set = {'SSCAN', 'SCARD'}, zset = {'ZSCAN', 'ZCARD'} }
+    local command = commands[kind]
+    local result
+    if pattern == '' then
+        result = redis.call(command[1], key, start, 'COUNT', page)
+    else
+        result = redis.call(command[1], key, start, 'MATCH', pattern, 'COUNT', page)
+    end
+    size = redis.call(command[2], key)
     next_cursor = result[1]
-    local step = kind == 'hash' and 2 or 1
+    local step = kind == 'set' and 1 or 2
     local count = #result[2] / step
     if count > 1024 then return redis.error_reply('VIEWLIMIT 集合页包含过多成员') end
     local limit = math.min(8192, math.floor(262144 / math.max(count, 1) / 2))
     for i = 1, #result[2], step do
         if kind == 'hash' then
             table.insert(entries, row(result[2][i], result[2][i+1], '', limit))
+        elseif kind == 'zset' then
+            table.insert(entries, row('', result[2][i], result[2][i+1], limit))
         else
             table.insert(entries, row('', result[2][i], '', limit))
         end
@@ -44,5 +59,9 @@ elseif kind == 'list' or kind == 'zset' then
             table.insert(entries, row('', values[i], values[i+1], 8192))
         end
     end
+elseif kind == 'stream' then
+    size = redis.call('XLEN', key)
 end
+local aliases = {['ReJSON-RL'] = 'json', ['TSDB-TYPE'] = 'timeseries'}
+kind = aliases[kind] or kind
 return {kind, ttl, size, next_cursor, value, entries}

@@ -32,6 +32,7 @@ import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
 import { useSshStore } from '@/stores/ssh';
 import { invokeCommand } from '@/utils/ipc';
 import RedisProfilePanel from '@/components/redis/RedisProfilePanel.vue';
+import SessionConfigSidebar from './SessionConfigSidebar.vue';
 
 const props = defineProps({
   visible: Boolean,
@@ -783,11 +784,7 @@ const groupOptions = computed(() => {
         <p v-if="!isRedisProtocol && validationError" id="session-validation-error" role="alert" class="session-validation-error">{{ validationError.message }}</p>
         <div v-show="!isRedisProtocol" layout="horizontal" class="session-compact-form" autocomplete="off" :model="formState" name="sessionForm">
           <div class="config-tabs flex">
-            <div class="config-tab-sidebar flex w-[100px] shrink-0 flex-col gap-0.5 pr-1">
-              <button v-for="tab in configTabs" :key="tab.key" type="button"
-                :class="['whitespace-nowrap px-2 py-1.5 rounded text-sm text-left outline-none transition-[background,color,box-shadow]', 'focus-visible:[box-shadow:var(--app-focus-shadow)] disabled:pointer-events-none disabled:opacity-45', activeConfigTab === tab.key ? 'bg-primary/15 text-primary font-semibold' : 'text-muted-foreground hover:bg-[var(--app-btn-hover)] hover:text-foreground active:bg-[var(--app-btn-pressed)]']"
-                @click="activeConfigTab = tab.key">{{ tab.label }}</button>
-            </div>
+            <SessionConfigSidebar v-model="activeConfigTab" :sections="configTabs" />
             <div v-show="activeConfigTab === 'basic'">
               <div class="compact-form-grid">
                 <div class="form-item mb-2" name="name"><label class="text-sm text-muted-foreground mb-1">会话名称</label>
@@ -1241,7 +1238,6 @@ const groupOptions = computed(() => {
   .protocol-tabs { padding-left: 0; padding-right: 0; }
   .session-form-content { padding-left: 0; padding-right: 0; }
   .config-tabs { flex-direction: column; max-height: none !important; }
-  .config-tab-sidebar { width: 100% !important; flex-direction: row !important; flex-wrap: wrap; border-right: 0; margin-bottom: 10px; }
   .form-item > :is(input, button, div) { max-width: calc(100vw - 180px); }
 }
 /* =============================================
@@ -1319,9 +1315,6 @@ const groupOptions = computed(() => {
   @apply min-h-0 max-h-[55vh];
 }
 
-.config-tab-sidebar {
-  @apply pt-1;
-}
 
 /* ── 紧凑表单网格 ── */
 .compact-form-grid {

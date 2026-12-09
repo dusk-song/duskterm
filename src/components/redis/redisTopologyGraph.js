@@ -1,5 +1,7 @@
 import { graphlib, layout } from '@dagrejs/dagre';
 
+const layoutPositions = new WeakMap();
+
 export const topologyRoles = {
   primary: { label: '主', name: '主节点', color: 'var(--app-toast-info)' },
   replica: { label: '副', name: '副本', color: 'var(--app-toast-success)' },
@@ -8,6 +10,7 @@ export const topologyRoles = {
 };
 
 export function redisTopologyGraph(rows, positions = null) {
+  const previous = positions ?? layoutPositions.get(rows);
   const byKey = new Map(rows.map(row => [row.key, row]));
   const primaries = rows.filter(row => row.role === 'primary');
   const edges = [];
@@ -31,12 +34,16 @@ export function redisTopologyGraph(rows, positions = null) {
       ...(row.details ?? []).map(value => ({ label: '信息', value })),
     ];
     const height = 90 + 20 * attributes.length;
-    return { id: row.key, type: 'redis', data: { ...row, attributes }, position: positions?.get(row.key), width, height,
+    const position = previous?.get(row.key);
+    return { id: row.key, type: 'redis', data: { ...row, attributes }, position: position && { ...position }, width, height,
       style: { width: width + 'px', height: height + 'px' },
       ariaLabel: (topologyRoles[row.role] ?? topologyRoles.unknown).name + ' ' + (row.address || row.id || '地址未知'),
       deletable: false, connectable: false, draggable: false, selectable: false };
   });
-  if (nodes.every(node => node.position)) return { nodes, edges };
+  if (nodes.every(node => node.position)) {
+    if (positions) layoutPositions.set(rows, previous);
+    return { nodes, edges };
+  }
   const graph = new graphlib.Graph();
   graph.setGraph({ rankdir: 'TB', nodesep: 44, ranksep: 84, marginx: 24, marginy: 24 });
   graph.setDefaultEdgeLabel(() => ({}));
@@ -47,5 +54,6 @@ export function redisTopologyGraph(rows, positions = null) {
     const point = graph.node(node.id);
     node.position = { x: point.x - node.width / 2, y: point.y - node.height / 2 };
   }
+  layoutPositions.set(rows, new Map(nodes.map(node => [node.id, { ...node.position }])));
   return { nodes, edges };
 }

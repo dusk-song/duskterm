@@ -1,5 +1,5 @@
 export function redisErrorMessage(cause) {
-  return cause instanceof Error ? cause.message : String(cause ?? 'Redis 请求失败');
+  return typeof cause?.message === 'string' ? cause.message : String(cause ?? 'Redis 请求失败');
 }
 
 export function isRedisConnectionError(cause, includeTimeout = false) {
@@ -15,10 +15,4 @@ export function redisReconnectDelay(session, attempts) {
 
 export function sameRedisPrimary(left, right) {
   return left?.host === right?.host && left?.port === right?.port;
-}
-
-export function redisAffectedKeys(change) {
-  return change.renameTo != null && change.renameTo !== change.key
-    ? [change.key, change.renameTo]
-    : [change.key];
 }

@@ -14,7 +14,8 @@ local function commit()
                 return redis.error_reply('NOPERM Redis mutation')
             end
         end
-    elseif #writes > 1 then
+    -- A move contains only LSET commands against the same key, with identical ACL checks.
+    elseif #writes > 1 and action ~= 'move' then
         return redis.error_reply('MUTATEUNSUPPORTED Redis 7')
     end
     for index, command in ipairs(writes) do
@@ -34,16 +35,23 @@ if expected_size >= 0 then
     local size_command = ({string = 'STRLEN', hash = 'HLEN', list = 'LLEN', set = 'SCARD', zset = 'ZCARD'})[kind]
     if redis.call(size_command, key) ~= expected_size then return 'conflict' end
 end
-if action == 'delete' then
+if action == 'delete' or action == 'metadata' then
     if kind == 'string' and ARGV[12] == '1' and (redis.call('STRLEN', key) ~= #expected or redis.call('GET', key) ~= expected) then
         return 'conflict'
     end
-    write('UNLINK', key)
-    return commit()
+    if action == 'delete' then
+        write('UNLINK', key)
+        return commit()
+    end
 end
 if action == 'create' or action == 'add' then
     if kind == 'string' and action == 'create' then
-        write('SET', key, value)
+        if key == destination and ttl > 0 then
+            write('SET', key, value, 'PX', ttl)
+            ttl = -1
+        else
+            write('SET', key, value)
+        end
     elseif kind == 'hash' and redis.call('HEXISTS', key, field) == 0 then
         write('HSET', key, field, value)
     elseif kind == 'list' then
@@ -58,6 +66,18 @@ if action == 'create' or action == 'add' then
 elseif action == 'string' then
     if kind ~= 'string' or redis.call('STRLEN', key) ~= #expected or redis.call('GET', key) ~= expected then return 'conflict' end
     write('SET', key, value, 'KEEPTTL')
+elseif action == 'move' then
+    local target, neighbor = tonumber(ARGV[13]), ARGV[14]
+    if kind ~= 'list' or key ~= destination or ttl ~= -1 or expected_size < 0
+        or not target or math.abs(index - target) ~= 1
+        or redis.call('LINDEX', key, index) ~= expected
+        or redis.call('LINDEX', key, target) ~= neighbor then
+        return 'conflict'
+    end
+    if expected ~= neighbor then
+        write('LSET', key, index, neighbor)
+        write('LSET', key, target, expected)
+    end
 elseif action == 'update' or action == 'remove' then
     if action == 'remove' and key ~= destination then return 'conflict' end
     if kind == 'hash' then

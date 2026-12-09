@@ -1,12 +1,19 @@
 local count = tonumber(ARGV[4]) or 96
 local kind_filter = ARGV[3]
+local aliases = {['ReJSON-RL'] = 'json', ['TSDB-TYPE'] = 'timeseries'}
 while true do
     local request = redis.call('SCAN', ARGV[1], 'MATCH', ARGV[2], 'COUNT', count)
     local budget = 262144
     local keys = {}
     for _, key in ipairs(request[2]) do
-        local kind = redis.call('TYPE', key).ok
-        if kind ~= 'none' and (kind_filter == '' or kind_filter == kind) then
+        local type_reply = redis.pcall('TYPE', key)
+        if type_reply.err and not string.find(type_reply.err, 'NOPERM', 1, true)
+            and not string.find(type_reply.err, 'ACL failure', 1, true) then
+            return type_reply
+        end
+        local kind = type_reply.ok
+        kind = aliases[kind] or kind
+        if kind and kind ~= 'none' and (kind_filter == '' or kind_filter == kind) then
             local preview = string.sub(key, 1, 8192)
             budget = budget - #preview - 48
             if budget < 0 then break end

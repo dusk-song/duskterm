@@ -8,23 +8,23 @@ import { TooltipHint } from '@/components/ui/tooltip';
 import { redisTopologyGraph, topologyRoles } from './redisTopologyGraph';
 import '@xyflow/vue/style.css';
 
-const props = defineProps({ rows: { type: Array, required: true }, active: Boolean });
+const props = defineProps({ rows: { type: Array, required: true } });
 const nodes = shallowRef([]);
 const edges = shallowRef([]);
 const viewer = shallowRef(null);
 const roleCounts = computed(() => Object.entries(topologyRoles).map(([key, value]) => ({
   ...value, count: props.rows.filter(row => (topologyRoles[row.role] ? row.role : 'unknown') === key).length,
 })).filter(role => role.count));
-const fitOptions = { padding: 0.18, minZoom: 0.25, maxZoom: 1, duration: 180 };
-let structure = '';
-let needsFit = true;
+const fitOptions = { padding: 0.18, minZoom: 0.25, maxZoom: 1 };
+let structure = null;
+let needsFit = false;
 
 function role(row) {
   return topologyRoles[row.role] ?? topologyRoles.unknown;
 }
 
 function fitView() {
-  if (props.active && viewer.value) {
+  if (viewer.value) {
     needsFit = false;
     void viewer.value.fitView(fitOptions);
   }
@@ -51,16 +51,12 @@ function updateGraph(keepLayout) {
 watch(() => props.rows, rows => {
   const nextStructure = JSON.stringify(rows.map(row => [row.key, row.role, row.upstreamKey, row.monitorService, row.status === 'configured', row.attributes?.length, row.details?.length, !!row.relation]));
   const changed = nextStructure !== structure;
+  if (structure !== null && changed) needsFit = true;
   structure = nextStructure;
   updateGraph(!changed);
   // Refit only when the topology structure changes; status refreshes preserve the viewport.
-  if (changed) {
-    needsFit = true;
-    void nextTick(fitIfNeeded);
-  }
+  if (needsFit) void nextTick(fitIfNeeded);
 }, { immediate: true });
-
-watch(() => props.active, active => { if (active) void nextTick(fitView); });
 </script>
 
 <template>
@@ -77,7 +73,7 @@ watch(() => props.active, active => { if (active) void nextTick(fitView); });
       :pro-options="{ hideAttribution: true }" :nodes-draggable="false" :nodes-connectable="false"
       :edges-reconnectable="false" :elements-selectable="false" :delete-key-code="null"
       :nodes-focusable="false" :edges-focusable="false" :zoom-on-double-click="false" :fit-view-options="fitOptions" fit-view
-      @init="viewer = $event; fitIfNeeded()" @nodes-initialized="fitIfNeeded">
+      @init="viewer = $event" @nodes-initialized="fitIfNeeded">
       <Background :gap="24" :size="1" />
       <template #node-redis="{ data }">
         <article class="redis-topology-node nopan h-full w-full rounded-lg border border-border bg-card p-3 text-foreground shadow-sm" :style="{ '--redis-role-color': role(data).color }">
