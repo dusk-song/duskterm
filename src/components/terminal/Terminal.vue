@@ -3078,11 +3078,11 @@ onUnmounted(() => {
     </div>
 
     <!-- Search Bar -->
-    <div v-show="searchVisible" ref="searchBarRef" class="search-bar">
+    <div v-show="searchVisible" ref="searchBarRef" class="search-bar" @mousedown.stop>
       <div class="search-input-wrapper">
         <Search class="search-icon" />
         <input ref="searchInput" v-model="searchText" type="text" placeholder="查找..."
-          class="terminal-search-input" autocomplete="off" spellcheck="false" @mousedown.stop @click.stop
+          class="terminal-search-input" autocomplete="off" spellcheck="false" @click.stop
           @input="handleSearchInput" @focus="handleSearchInputFocus" @blur="handleSearchInputBlur"
           @keydown="handleSearchKeydown" />
       </div>
