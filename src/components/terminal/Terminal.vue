@@ -51,7 +51,7 @@ import {
   replaceTerminalInputState,
   updateTerminalInputState,
 } from '@/utils/terminalCommandHistory';
-import { getTerminalTheme, loadTerminalThemeSettings } from '@/utils/terminalTheme';
+import { getTerminalTheme, loadTerminalThemeSettings, resolveTerminalFontChoice } from '@/utils/terminalTheme';
 
 const props = defineProps({
   sessionId: {
@@ -818,9 +818,8 @@ const SEARCH_INPUT_DEBOUNCE_MS = 100;
 const SEARCH_REFRESH_MS = 250;
 const SEARCH_SELECTION_MAX_LENGTH = 512;
 const terminalThemeSettings = ref(loadTerminalThemeSettings());
-const CJK_MONO_FALLBACK_FONTS = '"Sarasa Mono SC", "Microsoft YaHei Mono", "SimSun", monospace';
-const TERMINAL_DEFAULT_FONT = '"Maple Mono"';
-const TERMINAL_FONT_FALLBACKS = '"Cascadia Mono", "Courier New", ' + CJK_MONO_FALLBACK_FONTS;
+const TERMINAL_MONO_FONTS = '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono"';
+const TERMINAL_CJK_FONTS = '"Sarasa Mono SC", "Microsoft YaHei Mono", "Microsoft YaHei"';
 
 const focusTerminalSurface = () => {
   if (!term) return;
@@ -889,18 +888,15 @@ const safeUnlisten = (unlisten) => {
   }
 };
 
-const normalizeTerminalFontFamily = (configuredFontFamily) => {
-  const value = String(configuredFontFamily || '').trim();
-  if (!value || value === 'Consolas' || value === '"Consolas"' || value === "'Consolas'") {
-    return TERMINAL_DEFAULT_FONT;
-  }
-  if (value.includes(',') || value.startsWith('"') || value.startsWith("'")) return value;
-  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
-};
-
 const buildTerminalFontFamily = (configuredFontFamily) => {
-  const primary = normalizeTerminalFontFamily(configuredFontFamily);
-  return `${primary}, ${TERMINAL_FONT_FALLBACKS}`;
+  const value = resolveTerminalFontChoice(configuredFontFamily);
+  if (value === 'default') {
+    if (isDark.value) return `"Maple Mono", ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, monospace`;
+    return getComputedStyle(document.documentElement).getPropertyValue('--font-mono-system').trim() || 'monospace';
+  }
+  const isFormatted = value.includes(',') || value.startsWith('"') || value.startsWith("'");
+  const primary = !isFormatted && /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
+  return `${primary}, ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, "Maple Mono", monospace`;
 };
 
 const refreshTerminalSurface = (fit = true, repaint = false) => {
@@ -928,8 +924,11 @@ const refreshTerminalSurface = (fit = true, repaint = false) => {
 const applyTerminalTextRendering = (config = {}) => {
   if (!term) return;
   const fontFamily = buildTerminalFontFamily(config.font_family);
-  term.options.fontFamily = fontFamily;
-  terminalWrapperRef.value?.style.setProperty('--terminal-font-family', fontFamily);
+  const wrapperStyle = terminalWrapperRef.value?.style;
+  const fontChanged = term.options.fontFamily !== fontFamily;
+  if (!fontChanged && wrapperStyle?.getPropertyValue('--terminal-font-family') === fontFamily) return;
+  if (fontChanged) term.options.fontFamily = fontFamily;
+  wrapperStyle?.setProperty('--terminal-font-family', fontFamily);
   refreshTerminalSurface(true, true);
 };
 
@@ -992,6 +991,7 @@ const handleGlobalBackgroundAvailabilityChanged = () => requestAnimationFrame(ap
 
 watch(isDark, () => {
   applyTerminalTheme();
+  applyTerminalTextRendering(currentSession.value?.config);
 });
 
 const recordCommandHistory = (command, source = 'terminal') => {

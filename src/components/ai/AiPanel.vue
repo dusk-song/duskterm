@@ -589,7 +589,7 @@ onMounted(async () => {
 .skill-picker{display:grid;gap:4px;max-height:180px;overflow:auto;margin-bottom:6px;padding:8px;border:1px solid var(--app-border-dark);border-radius:8px;background:var(--app-bg-dialog);font-size:12px;overflow-wrap:anywhere}
 .skill-option{justify-content:flex-start;white-space:normal;text-align:left}.skill-directory{user-select:text}
 .ai-panel{height:100%;min-height:0;display:flex;flex-direction:column;container-type:size;overflow-y:auto;color:var(--app-text);font-size:12px}
-header{display:flex;flex:none;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-bottom:1px solid var(--app-border-light)}.header-actions{display:flex;flex:none;gap:4px}
+header{display:flex;flex:none;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-bottom:1px solid var(--app-panel-divider)}.header-actions{display:flex;flex:none;gap:4px}
 .messages{flex:1;min-height:28px;overflow:auto;padding:0 12px;scrollbar-gutter:stable}
 .message-content{min-height:100%}
 .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:100%;text-align:center;color:var(--app-text-muted);line-height:1.6;padding:24px 8px}.empty strong{color:var(--app-text);font-size:15px}

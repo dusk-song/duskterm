@@ -334,10 +334,10 @@ const workspaceRef = ref(null);
 const workspaceWidth = ref(0);
 const leftColumnWidth = ref(360);
 const toolPanelWidth = ref(440);
-const isDraggingColumn = ref(false);
+const draggingColumn = ref(null);
 let finishWorkspaceResize = null;
 const workspaceSeparatorSize = 4;
-const workspaceGridGap = 6;
+const workspaceGridGap = 2;
 const workspaceGridPaddingX = 8;
 const leftColumnMinWidth = 280;
 const rightColumnMinWidth = 320;
@@ -449,7 +449,7 @@ const startWorkspaceResize = (axis, event) => {
   const previousCursor = document.body.style.cursor;
   const previousUserSelect = document.body.style.userSelect;
 
-  isDraggingColumn.value = true;
+  draggingColumn.value = axis;
   notifyTerminalLayoutDragging(true, { source: 'workspace-column', deferFit: true });
   document.body.style.cursor = 'col-resize';
   document.body.style.userSelect = 'none';
@@ -532,7 +532,7 @@ const startWorkspaceResize = (axis, event) => {
     window.removeEventListener('blur', onMouseUp);
     document.body.style.cursor = previousCursor;
     document.body.style.userSelect = previousUserSelect;
-    isDraggingColumn.value = false;
+    draggingColumn.value = null;
 
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
@@ -1397,6 +1397,7 @@ useWindowInteraction({ onResize: measureWorkspace });
 
         <!-- Column resize handle -->
         <div v-if="hasWorkspaceLeftPanels && !aiMaximized" class="workspace-separator workspace-separator-vertical"
+          :class="{ 'is-dragging': draggingColumn === 'columns' }"
           role="separator" tabindex="0" aria-label="调整会话面板宽度" aria-orientation="vertical" :aria-valuenow="Math.round(leftColumnWidth)" @keydown="resizeWorkspaceByKey('columns', $event)"
           @mousedown="startWorkspaceResize('columns', $event)" />
 
@@ -1449,6 +1450,7 @@ useWindowInteraction({ onResize: measureWorkspace });
         </TiledPanel>
 
         <div v-if="hasWorkspaceRightPanel && !aiMaximized" class="workspace-separator workspace-separator-vertical"
+          :class="{ 'is-dragging': draggingColumn === 'tool' }"
           role="separator" tabindex="0" aria-label="调整工具面板宽度" aria-orientation="vertical" :aria-valuenow="Math.round(toolPanelWidth)" @keydown="resizeWorkspaceByKey('tool', $event)"
           @mousedown="startWorkspaceResize('tool', $event)" />
 
@@ -1530,7 +1532,7 @@ useWindowInteraction({ onResize: measureWorkspace });
   flex: 1;
   display: grid;
   grid-template-columns: minmax(320px, 30vw) minmax(0, 1fr);
-  gap: 6px;
+  gap: v-bind('workspaceGridGap + "px"');
   min-height: 0;
   padding: 12px;
   box-sizing: border-box;
@@ -1546,7 +1548,7 @@ useWindowInteraction({ onResize: measureWorkspace });
   height: 100vh;
   display: flex;
   flex-direction: column;
-  background: hsl(var(--background));
+  background: var(--app-workspace-bg);
   isolation: isolate;
 }
 
@@ -1570,29 +1572,23 @@ useWindowInteraction({ onResize: measureWorkspace });
 .app-shell.has-floating-surfaces {
   --workspace-surface-bg: var(--app-panel-bg);
   --workspace-side-panel-top-offset: 0px;
-  --tb-bg: color-mix(in srgb, var(--app-bg-dialog) 78%, transparent);
+  --tb-bg: var(--workspace-surface-bg);
   --tb-border: var(--app-panel-border);
   --tb-shadow: var(--app-panel-shadow);
 }
-.app-shell.has-global-background { --workspace-surface-bg: color-mix(in srgb, var(--app-panel-bg) 78%, transparent); }
-.app-shell.has-floating-surfaces:not(.has-global-background) .workspace-panel { box-shadow: none; }
 .app-shell.has-global-background {
+  --workspace-surface-bg: color-mix(in srgb, var(--app-panel-bg) 78%, transparent);
+  --workspace-split-gap-bg: transparent;
   background: transparent;
 }
+.app-shell.has-floating-surfaces:not(.has-global-background) .workspace-panel { box-shadow: none; }
 .app-shell.has-floating-surfaces .workspace-grid {
   padding: 0 4px 4px;
   background: transparent;
   box-shadow: none;
 }
-.app-shell.has-floating-surfaces .workspace-panel.tiled-panel:not(.workspace-panel-main) {
-  background: var(--workspace-surface-bg);
-}
-.app-shell.has-floating-surfaces .workspace-panel-main.tiled-panel {
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
-}
 .app-shell.has-floating-surfaces .workspace-panel-main.tiled-panel.is-empty {
+  background: transparent;
   border-color: transparent;
   box-shadow: none;
 }
@@ -1685,8 +1681,20 @@ useWindowInteraction({ onResize: measureWorkspace });
   opacity: 1;
 }
 .workspace-separator::before { content: ''; position: absolute; inset: 0 -3px; }
-.workspace-separator::after { content: ''; position: absolute; inset: 8px 1px; border-radius: 2px; background: transparent; }
-.workspace-separator:hover::after, .workspace-separator:focus-visible::after { background: var(--app-focus-border); }
+.workspace-separator::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 1px;
+  height: 26px;
+  max-height: 100%;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: var(--app-panel-resize-handle);
+  pointer-events: none;
+}
+.workspace-separator:is(:hover, :focus-visible, .is-dragging)::after { background: var(--app-focus-border); }
 
 .workspace-separator-vertical {
   width: 4px;
@@ -1895,70 +1903,6 @@ html.dark .empty-left {
 
 .custom-tab-label:active {
   cursor: grabbing;
-}
-
-.terminal-split {
-  height: 100%;
-  display: flex;
-  gap: 0;
-}
-
-.terminal-split.split-vertical {
-  flex-direction: row;
-}
-
-.terminal-split.split-horizontal {
-  flex-direction: column;
-}
-
-.terminal-split .split-pane {
-  flex: 0 0 auto;
-  min-width: 0;
-  min-height: 0;
-  border-right: 1px solid var(--app-border-shadow);
-  border-bottom: 1px solid var(--app-border-shadow);
-}
-
-.split-leaf {
-  flex: 1 1 auto;
-  height: 100%;
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-}
-
-.terminal-split.split-vertical .split-pane:last-child {
-  border-right: none;
-}
-
-.terminal-split.split-horizontal .split-pane:last-child {
-  border-bottom: none;
-}
-
-.split-divider {
-  background: var(--app-bg-dialog);
-  position: relative;
-  z-index: 5;
-  flex: 0 0 auto;
-}
-
-.divider-vertical {
-  width: 6px;
-  cursor: col-resize;
-  border-left: 1px solid var(--app-border-shadow);
-  border-right: 1px solid var(--app-border-light);
-}
-
-.divider-horizontal {
-  height: 6px;
-  cursor: row-resize;
-  border-top: 1px solid var(--app-border-shadow);
-  border-bottom: 1px solid var(--app-border-light);
-}
-
-.split-focused {
-  /* outline: 1px solid var(--app-selection-bg); */
-  outline-offset: -1px;
 }
 
 .resize-handle {

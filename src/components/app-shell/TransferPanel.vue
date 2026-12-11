@@ -368,8 +368,8 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   min-height: 40px;
   margin: 0 4px 4px;
   overflow: hidden;
-  border: 1px solid transparent;
-  border-radius: 9px;
+  border: 1px solid var(--app-panel-border);
+  border-radius: var(--niri-radius-lg);
   background: var(--workspace-surface-bg, var(--app-panel-bg));
   box-shadow: none;
   transition: none;
@@ -385,6 +385,8 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   align-items: center;
   border-bottom: 1px solid transparent;
 }
+
+.transfer-panel.expanded .transfer-header { border-bottom-color: var(--app-panel-divider); }
 
 .transfer-title {
   display: flex;
@@ -434,7 +436,7 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   align-items: center;
   justify-content: space-between;
   padding: 0 8px 0 14px;
-  border-bottom: 1px solid color-mix(in srgb, var(--app-border-shadow) 52%, transparent);
+  border-bottom: 1px solid var(--app-panel-divider);
 }
 
 .transfer-filters {
@@ -443,7 +445,7 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   align-items: center;
   gap: 10px;
   color: var(--app-text-muted);
-  font-size: 11px;
+  font-size: var(--app-font-caption-size);
 }
 
 .transfer-filters button {
@@ -504,6 +506,8 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   transition: background-color 120ms ease;
 }
 
+.transfer-task:not(:last-child) { border-bottom-color: var(--app-panel-divider); }
+
 .transfer-task:hover {
   background: color-mix(in srgb, var(--app-text) 4%, transparent);
 }
@@ -563,7 +567,7 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   margin-top: 4px;
   overflow: hidden;
   color: var(--app-text-muted);
-  font-size: 10px;
+  font-size: var(--app-font-caption-size);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -582,7 +586,7 @@ const clearFinished = () => transferStore.clearFinishedTasks();
 
 .transfer-state {
   color: var(--app-text-secondary);
-  font-size: 11px;
+  font-size: var(--app-font-caption-size);
   text-align: right;
   white-space: nowrap;
 }
@@ -663,7 +667,7 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   flex: 1;
   place-items: center;
   color: var(--app-text-muted);
-  font-size: 11px;
+  font-size: var(--app-font-caption-size);
 }
 
 @keyframes transfer-spin {

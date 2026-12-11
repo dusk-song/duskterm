@@ -33,14 +33,10 @@ const props = defineProps({
   min-height: 0;
   height: 100%;
   border-radius: var(--niri-radius-lg, 14px);
-  background: var(--app-panel-bg);
-  border: var(--niri-border-width, 1px) solid transparent;
+  background: var(--workspace-surface-bg, var(--app-panel-bg));
+  border: 1px solid var(--app-panel-border);
   box-shadow: none;
   overflow: hidden;
-}
-
-html.dark .tiled-panel {
-  background: var(--app-panel-bg);
 }
 
 .tiled-panel__body {

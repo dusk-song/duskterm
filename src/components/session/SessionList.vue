@@ -758,7 +758,7 @@ const handleImportSessions = async () => {
 </template>
 
 <style scoped>
-.session-heading { display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px; border-bottom: 1px solid transparent; }
+.session-heading { display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px; border-bottom: 1px solid var(--app-panel-divider); }
 .session-heading strong { font-size: 13px; }
 .tree-row[aria-selected="true"] { background: var(--app-selection-bg); box-shadow: inset 2px 0 var(--color-primary); }
 .session-tree-viewport:focus-visible { outline: 1px solid var(--app-focus-border); outline-offset: -1px; }

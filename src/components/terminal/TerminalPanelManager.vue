@@ -351,32 +351,50 @@ const panelStripStyle = computed(() => isClassicTabs.value
 
 .split-divider {
   position: absolute;
-  z-index: 10;
-  border: 0;
-  background: transparent;
-  transition: opacity 120ms ease;
 }
 
-.split-divider::after { content: ''; position: absolute; inset: 2px; border-radius: 2px; background: transparent; }
-.split-divider:hover::after { background: var(--app-focus-border); }
+.split-divider::before,
+.split-divider::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+}
+
+.split-divider::before {
+  z-index: 10;
+  background: var(--workspace-split-gap-bg, var(--app-workspace-bg));
+}
+
+.split-divider::after {
+  z-index: 11;
+  background: var(--app-panel-border);
+}
+
+.split-divider:is(:hover, .is-dragging)::after { background: var(--app-focus-border); }
 
 .divider-vertical {
   width: 8px;
-  transform: translateX(-50%);
+  margin-left: -4px;
   cursor: col-resize;
 }
 
+.divider-vertical::before { inset: 0 2px; }
+.divider-vertical::after { inset: 0 auto 0 4px; width: 1px; }
+
 .divider-horizontal {
   height: 8px;
-  transform: translateY(-50%);
+  margin-top: -4px;
   cursor: row-resize;
 }
+
+.divider-horizontal::before { inset: 2px 0; }
+.divider-horizontal::after { inset: 4px 0 auto; height: 1px; }
 
 .split-focused::after {
   content: '';
   position: absolute;
   z-index: 2;
-  top: 0;
+  top: 4px;
   left: calc(50% - 12px);
   width: 24px;
   height: 2px;

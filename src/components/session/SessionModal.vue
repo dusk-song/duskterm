@@ -31,6 +31,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
 import { useSshStore } from '@/stores/ssh';
 import { invokeCommand } from '@/utils/ipc';
+import { resolveTerminalFontChoice } from '@/utils/terminalTheme';
 import RedisProfilePanel from '@/components/redis/RedisProfilePanel.vue';
 import SessionConfigSidebar from './SessionConfigSidebar.vue';
 
@@ -134,7 +135,7 @@ const formState = reactive({
   term_type: 'xterm-256color',
   encoding: 'UTF-8', // Added to requirements
   font_size: 14,
-  font_family: 'Maple Mono',
+  font_family: 'default',
 
   // Connection
   connect_timeout: 10,
@@ -297,6 +298,7 @@ watch([() => props.visible, () => props.sessionData], ([val]) => {
       data.jump_password = '';
       data.jump_passphrase = '';
       data.proxy_pass = '';
+      data.font_family = resolveTerminalFontChoice(data.font_family);
       Object.assign(formState, defaultState, data);
       normalizeSerialFormFields();
       activeProtocol.value = formState.protocol || 'ssh';
@@ -390,7 +392,7 @@ function getNewSessionState() {
     term_type: 'xterm-256color',
     encoding: 'UTF-8',
     font_size: 14,
-    font_family: 'Maple Mono',
+    font_family: 'default',
     connect_timeout: 10,
     keep_alive_interval: 0,
     local_forward: '',
@@ -590,7 +592,7 @@ const buildSessionConfig = () => {
   sessionConfig.group = normalizeOptional(sessionConfig.group);
   sessionConfig.term_type = normalizeOptional(sessionConfig.term_type);
   sessionConfig.encoding = normalizeOptional(sessionConfig.encoding);
-  sessionConfig.font_family = normalizeOptional(sessionConfig.font_family);
+  sessionConfig.font_family = sessionConfig.font_family === 'default' ? null : normalizeOptional(sessionConfig.font_family);
   sessionConfig.local_forward = normalizeOptional(sessionConfig.local_forward);
   sessionConfig.remote_forward = normalizeOptional(sessionConfig.remote_forward);
   sessionConfig.proxy_type = normalizeOptional(sessionConfig.proxy_type) || 'none';
@@ -1004,7 +1006,7 @@ const groupOptions = computed(() => {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent :side-offset="4">
-                      <SelectItem value="Maple Mono">Maple Mono</SelectItem>
+                      <SelectItem value="default">跟随主题</SelectItem>
                       <SelectItem value="Consolas">Consolas</SelectItem>
                       <SelectItem value="'Courier New'">Courier New</SelectItem>
                       <SelectItem value="'Fira Code'">Fira Code</SelectItem>

@@ -126,7 +126,7 @@ onUnmounted(() => {
 
 <style scoped>
 .transfer-progress-row { display: grid; grid-template-columns: minmax(0, 1fr) 34px; align-items: center; gap: 8px; margin-top: 7px; }
-.transfer-progress-row > span { color: var(--app-text-muted); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
+.transfer-progress-row > span { color: var(--app-text-muted); font-size: var(--app-font-caption-size); text-align: right; font-variant-numeric: tabular-nums; }
 .transfer-progress { height: 3px; overflow: hidden; border-radius: 999px; background: color-mix(in srgb, var(--app-text) 9%, transparent); }
 .transfer-progress i { display: block; width: 100%; height: 100%; border-radius: inherit; background: var(--color-primary); transform: scaleX(0); transform-origin: left center; }
 </style>
