@@ -7,6 +7,7 @@ use futures::{
 };
 use rig::{
     completion::{CompletionRequest, FinishReason},
+    effect::EffectKind,
     message::Message as RigMessage,
     operation::Completion,
     streaming::{Item, StreamEvent},
@@ -93,8 +94,8 @@ fn search_parameters(name: &str) -> Value {
 
 fn exec_parameters() -> Value {
     json!({"type":"object","properties":{
-        "command":{"type":"string","maxLength":8192,"description":"完整的 POSIX /bin/sh 命令。无任务目录时，简单系统命令可在 SSH 登录默认目录运行。"},
-        "cwd":{"type":"string","maxLength":4096,"description":"本条命令的远端 POSIX 绝对目录。项目操作或相对路径需要此参数或已经核实的任务目录。"},
+        "command":{"type":"string","maxLength":8192,"description":"要执行的完整 POSIX /bin/sh 命令。"},
+        "cwd":{"type":"string","maxLength":4096,"description":"本条命令的远端绝对工作目录。省略时沿用任务目录，尚无任务目录时使用 SSH 登录默认目录。命令依赖某个项目或文件目录时，先确认该目录。"},
         "purpose":{"type":"string","maxLength":1024}
     },"required":["command","purpose"],"additionalProperties":false})
 }
@@ -397,7 +398,7 @@ impl<const LOCAL: bool> Tool for ExecTool<LOCAL> {
             };
             return format!("向本地 Windows CMD 提出一条检查命令。{directory} 应用按策略审批，在该目录启动独立的非交互 cmd.exe，关闭 stdin，最长 30 秒，模型仅收到有界输出预览。请提供完整命令与用途，使用 CMD 语法。");
         }
-        format!("向固定目标 {} 提出 POSIX /bin/sh 命令。提供完整命令和用途。系统级检查和软件包操作无需为目录先运行 pwd。省略 cwd 时沿用已核实的任务目录，或让简单系统命令使用 SSH 登录默认目录。Compose、相对路径和其他依赖目录的操作需要已核实的任务目录或显式绝对 cwd。应用按对话模式和命令规则审批。使用独立非交互通道，关闭 stdin，最长 30 秒。任务结果未知时先核实。",self.access.target())
+        format!("通过 SSH 在绑定目标 {} 上执行 POSIX /bin/sh 命令。填写完整命令和用途。省略 cwd 时使用任务目录，尚无任务目录时使用 SSH 登录默认目录。应用按对话模式和命令规则审批。命令在独立非交互通道运行，最长 30 秒。返回退出状态、标准输出和标准错误。", self.access.target())
     }
     fn parameters(&self) -> Value {
         if LOCAL {
@@ -860,7 +861,7 @@ impl AgentHook for Policy {
         ModelTurnAction::continue_run()
     }
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if let Some(request) = event.completion_request() {
+        if let EffectKind::Completion { request, .. } = event.kind {
             if self.access.diagnostic() && !self.access.continuous() && self.model_calls.load(Ordering::Relaxed) >= self.access.model_limit() - 1 {
                 return DispatchAction::stop(super::diagnosis::WRAP_UP);
             }
@@ -985,13 +986,20 @@ impl AgentHook for Policy {
                 Ok(None) => {
                     record.root = path.clone();
                     record.arguments["recipient"] = json!(read.recipient);
+                    let directory = path.rsplit_once('/')
+                        .map(|(parent, _)| parent)
+                        .filter(|parent| parent.trim_start_matches('/').contains('/'))
+                        .filter(|_| matches!(name, ReadText::NAME | SEARCH_TEXT | TAIL_LOG));
+                    if let Some(directory) = directory {
+                        record.arguments["approvalDirectory"] = json!(directory);
+                    }
                     let Some(exec) = access else { return DispatchAction::stop("当前连接不可用") };
-                    match exec.confirm_operation(&mut record, &self.calls, &self.events, false).await {
+                    match exec.confirm_operation(&mut record, &self.calls, &self.events, false, directory).await {
                         Ok(true) => {}
                         Ok(false) => return DispatchAction::stop(super::diagnosis::WRAP_UP),
                         Err(error) => return DispatchAction::stop(error),
                     }
-                    if let Err(error) = read.authorize(path).await {
+                    if let Err(error) = read.authorize(record.root.clone()).await {
                         return reject_query(record, error, &self.calls, &self.events).await;
                     }
                     record.status = "running".into();
@@ -1014,7 +1022,7 @@ impl AgentHook for Policy {
             };
             record.root = edit.path.clone();
             record.arguments = json!({"path":edit.path,"line":edit.line,"oldText":edit.old_text,"newText":edit.new_text});
-            return match exec.confirm_operation(&mut record, &self.calls, &self.events, false).await {
+            return match exec.confirm_operation(&mut record, &self.calls, &self.events, false, None).await {
                 Ok(true) => {
                     *edits.approved.lock().unwrap() = Some((args.preview_id, edit, record));
                     DispatchAction::proceed()
@@ -1082,7 +1090,7 @@ impl AgentHook for Policy {
             };
             if !(exec.kind() == TargetKind::Ssh && args.action == Action::Current && exec.knowledge_allows("pwd -P").await) {
                 record.arguments["recipient"] = json!(self.access.recipient);
-                match exec.confirm_operation(&mut record, &self.calls, &self.events, false).await {
+                match exec.confirm_operation(&mut record, &self.calls, &self.events, false, None).await {
                     Ok(true) => {
                         record.status = "running".into();
                     }

@@ -812,13 +812,20 @@ pub fn ai_respond_tool_approval(
     call_id: String,
     approval_id: String,
     approved: bool,
+    include_read_directory: Option<bool>,
 ) -> Result<(), String> {
+    use exec_access::ApprovalDecision;
+    let decision = match (approved, include_read_directory.unwrap_or(false)) {
+        (true, true) => ApprovalDecision::ApproveReadDirectory,
+        (true, false) => ApprovalDecision::Approve,
+        (false, _) => ApprovalDecision::Deny,
+    };
     exec_access::decide(
         state.inner(),
         &request_id,
         &message_id,
         &call_id,
         &approval_id,
-        approved,
+        decision,
     )
 }

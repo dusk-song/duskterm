@@ -100,13 +100,20 @@ impl ExecArgs {
     }
 }
 
+pub(super) enum ApprovalDecision {
+    Approve,
+    ApproveReadDirectory,
+    Deny,
+}
+
 pub(super) struct Pending {
     request_id: String,
     message_id: String,
     call_id: String,
     expires: u64,
     live: Live,
-    sender: oneshot::Sender<bool>,
+    permits_read_directory: bool,
+    sender: oneshot::Sender<ApprovalDecision>,
 }
 struct PendingGuard {
     approvals: Approvals,
@@ -306,7 +313,7 @@ pub(super) fn decide(
     message_id: &str,
     call_id: &str,
     approval_id: &str,
-    approved: bool,
+    decision: ApprovalDecision,
 ) -> Result<(), String> {
     let mut pending = state.approvals.lock().map_err(|_| "确认状态不可用")?;
     let entry = pending.get(approval_id).ok_or("该命令确认已失效或已处理")?;
@@ -325,11 +332,14 @@ pub(super) fn decide(
     if now() >= entry.expires {
         return Err("命令确认已超时".into());
     }
+    if matches!(decision, ApprovalDecision::ApproveReadDirectory) && !entry.permits_read_directory {
+        return Err("该操作没有可授权的读取目录".into());
+    }
     pending
         .remove(approval_id)
         .unwrap()
         .sender
-        .send(approved)
+        .send(decision)
         .map_err(|_| "命令已停止等待确认".into())
 }
 
@@ -386,53 +396,14 @@ fn bare_operand(word: &str) -> bool {
     word.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && !word.contains('/')
 }
 
-fn package_name(word: &str) -> bool {
-    bare_operand(word) && !word.rsplit_once('.').is_some_and(|(_, extension)| {
-        ["deb", "rpm", "apk"].iter().any(|suffix| extension.eq_ignore_ascii_case(suffix))
-    })
-}
-
 fn ssh_read_only(words: &[&str]) -> bool {
     match words {
-        ["pwd" | "whoami" | "uptime" | "df" | "id"] => true,
+        ["pwd" | "whoami" | "uptime" | "df" | "id" | "hostname"] => true,
         ["pwd", "-P"] | ["uname", "-s" | "-a"] => true,
         ["cat", "/etc/os-release"] | ["cat", "--", "/etc/os-release"] => true,
-        ["vim", "--version"] | ["command", "-v", "vim"] => true,
-        ["dpkg", "-s", package] | ["rpm", "-q", package] | ["apt-cache", "policy", package] => package_name(package),
+        ["command", "-v", executable] => bare_operand(executable),
         ["ls" | "stat", "--", path] => !path.is_empty(),
         ["systemctl", "is-active" | "is-enabled" | "is-failed", unit] => bare_operand(unit),
-        _ => false,
-    }
-}
-
-// Only recognize simple commands whose operands do not refer to the login directory.
-fn ssh_login_directory_command(command: &str) -> bool {
-    let Some(words) = ssh_words(command) else {
-        return false;
-    };
-    let words = match words.as_slice() {
-        ["sudo", "-n", rest @ ..] | ["sudo", rest @ ..] => rest,
-        words => words,
-    };
-    if ssh_read_only(words) {
-        return !matches!(words, ["ls" | "stat", "--", path] if !path.starts_with('/'));
-    }
-    match words {
-        ["apt" | "apt-get" | "dnf" | "yum" | "zypper" | "apk" | "pacman", args @ ..] => {
-            let mut args = args.iter().copied().filter(|arg| {
-                !matches!(*arg, "-y" | "--yes" | "--no-install-recommends" | "--no-cache" | "--noconfirm")
-            });
-            match args.next() {
-                Some("update" | "upgrade" | "-Sy") => args.all(package_name),
-                Some("install" | "remove" | "add" | "del" | "-S") => args.next().is_some_and(package_name) && args.all(package_name),
-                _ => false,
-            }
-        }
-        ["systemctl", args @ ..] => {
-            let args = args.strip_prefix(&["--no-pager"]).unwrap_or(args);
-            matches!(args, ["status" | "start" | "stop" | "restart" | "reload" | "enable" | "disable", units @ ..]
-                if !units.is_empty() && units.iter().all(|unit| bare_operand(unit)))
-        }
         _ => false,
     }
 }
@@ -475,23 +446,15 @@ impl ExecRun {
         self.access.cmd_directory.as_deref()
     }
     pub fn directory_label(&self, args: &serde_json::Value) -> String {
-        if self.is_terminal_task() {
-            return args.get("cwd").and_then(serde_json::Value::as_str).map(str::to_owned)
-                .or_else(|| self.task_directory())
-                .unwrap_or_else(|| if self.kind() == TargetKind::Ssh
-                    && args["command"].as_str().is_some_and(ssh_login_directory_command)
-                {
-                    SSH_LOGIN_DIRECTORY.into()
-                } else {
-                    "任务目录待核实".into()
-                });
-        }
+        let cwd = args.get("cwd").and_then(serde_json::Value::as_str);
         match &self.access.backend {
-            Backend::Ssh(_) => args
-                .get("cwd")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(SSH_LOGIN_DIRECTORY)
-                .into(),
+            Backend::Ssh(_) => cwd.map(str::to_owned)
+                .or_else(|| self.task_directory())
+                .unwrap_or_else(|| SSH_LOGIN_DIRECTORY.into()),
+            #[cfg(windows)]
+            Backend::Cmd(_) if self.is_terminal_task() => cwd.map(str::to_owned)
+                .or_else(|| self.task_directory())
+                .unwrap_or_else(|| "任务目录待核实".into()),
             #[cfg(windows)]
             Backend::Cmd(directory) => directory.to_string_lossy().into_owned(),
         }
@@ -515,11 +478,7 @@ impl ExecRun {
             return Ok(Some(directory.into()));
         }
         args.validate()?;
-        let directory = args.cwd.clone().or(task_directory);
-        if directory.is_none() && !ssh_login_directory_command(&args.command) {
-            return Err("此 SSH 命令需要项目或文件所在目录，请填写绝对路径 cwd，或先核实任务工作目录".into());
-        }
-        Ok(directory)
+        Ok(args.cwd.clone().or(task_directory))
     }
     pub fn terminal_task(mut self, directory: Option<String>) -> Self {
         self.task_directory = Some(Arc::new(Mutex::new(directory)));
@@ -712,7 +671,7 @@ impl ExecRun {
             self.check_live()?;
             true
         } else {
-            self.confirm_operation(&mut record, calls, events, true).await?
+            self.confirm_operation(&mut record, calls, events, true, None).await?
         };
         if approved {
             *self.permit.lock().map_err(|_| "执行许可不可用")? = Some(ExecPermit { args, record, directory });
@@ -726,6 +685,7 @@ impl ExecRun {
         calls: &Calls,
         events: &Events,
         command: bool,
+        read_directory: Option<&str>,
     ) -> Result<bool, String> {
         self.check_live()?;
         let approval = id();
@@ -739,6 +699,7 @@ impl ExecRun {
                 call_id: record.call_id.clone(),
                 expires,
                 live: self.access.live.clone(),
+                permits_read_directory: read_directory.is_some(),
                 sender: tx,
             },
         );
@@ -761,8 +722,11 @@ impl ExecRun {
         record.approval_id = None;
         record.approval_expires_at = None;
         match decision {
-            Ok(Ok(true)) => {
+            Ok(Ok(decision @ (ApprovalDecision::Approve | ApprovalDecision::ApproveReadDirectory))) => {
                 self.check_live()?;
+                if matches!(decision, ApprovalDecision::ApproveReadDirectory) {
+                    record.root = read_directory.ok_or("该操作没有可授权的读取目录")?.to_owned();
+                }
                 record.status = "approved".into();
                 record.approval_mode = command.then_some(ApprovalMode::Manual);
                 tools::publish(record.clone(), calls, events, true).await?;
@@ -773,7 +737,7 @@ impl ExecRun {
                 if let Some(budget) = &self.diagnostic_budget {
                     budget.lock().map_err(|_| "任务预算不可用")?.blocked = true;
                 }
-                record.status = if matches!(decision, Ok(Ok(false))) {
+                record.status = if matches!(decision, Ok(Ok(ApprovalDecision::Deny))) {
                     "denied"
                 } else {
                     "expired"
@@ -984,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_directory_is_needed_only_for_directory_dependent_commands() {
+    fn ssh_uses_the_same_directory_defaults_for_any_command() {
         let state = AiState::new(std::path::Path::new("unused"));
         let run = ssh_run(&state, "request");
         let args = |command: &str, cwd: Option<&str>| ExecArgs {
@@ -992,23 +956,21 @@ mod tests {
             cwd: cwd.map(str::to_owned),
             purpose: "check".into(),
         };
-        for command in ["cat /etc/os-release", "sudo -n apt-get install -y vim", "vim --version"] {
+        for command in ["custom-service --version", "custom-service status 2>&1 | head", "cat ./status"] {
             let directory = run.command_directory(&args(command, None)).unwrap();
             assert_eq!(directory, None);
             assert!(!crate::ssh::exec::shell_command(command, directory.as_deref()).contains("cd "));
         }
-        for command in [
-            "docker compose ps", "docker compose -f ./compose.yaml up -d", "cat README.md",
-            "sudo apt install ./vim.deb", "dnf install vim.rpm", "apt update && ./install.sh",
-        ] {
-            assert!(run.command_directory(&args(command, None)).is_err(), "{command}");
-        }
-        assert!(run.command_directory(&args("docker compose ps", Some("./project"))).is_err());
-        let directory = run.command_directory(&args("docker compose ps", Some("/srv/project"))).unwrap();
+        assert_eq!(run.directory_label(&json!({})), SSH_LOGIN_DIRECTORY);
+        let command = "./project-task status";
+        assert!(run.command_directory(&args(command, Some("./project"))).is_err());
+        let directory = run.command_directory(&args(command, Some("/srv/project"))).unwrap();
         assert_eq!(directory.as_deref(), Some("/srv/project"));
-        assert!(crate::ssh::exec::shell_command("docker compose ps", directory.as_deref()).contains("/srv/project"));
+        assert!(crate::ssh::exec::shell_command(command, directory.as_deref()).contains("/srv/project"));
         let run = run.terminal_task(Some("/srv/task".into()));
-        assert_eq!(run.command_directory(&args("docker compose ps", None)).unwrap().as_deref(), Some("/srv/task"));
+        assert_eq!(run.directory_label(&json!({})), "/srv/task");
+        assert_eq!(run.command_directory(&args(command, None)).unwrap().as_deref(), Some("/srv/task"));
+        assert_eq!(run.command_directory(&args(command, Some("/srv/project"))).unwrap().as_deref(), Some("/srv/project"));
     }
 
     #[tokio::test]
@@ -1028,7 +990,7 @@ mod tests {
         });
         let mut dangerous = sensitive.clone();
         dangerous["id"] = json!("dangerous");
-        dangerous["command"] = json!("^apt-get remove vim$");
+        dangerous["command"] = json!("^custom-service cleanup$");
         dangerous["safetyLevel"] = json!("dangerous");
         let rules = json!({"schema_version":1,"entries":[sensitive.clone(),dangerous]}).to_string();
         let mut invalid_pattern = sensitive;
@@ -1040,12 +1002,12 @@ mod tests {
         for mode in [ApprovalMode::Manual, ApprovalMode::Automatic] {
             for (command, file, expected_auto) in [
                 ("whoami", Some(rules.as_str()), false),
-                ("apt-get remove vim", Some(rules.as_str()), false),
+                ("custom-service cleanup", Some(rules.as_str()), false),
                 ("cat /etc/os-release", None, false),
                 ("cat /etc/os-release", Some("invalid JSON"), false),
                 ("cat /etc/os-release", Some(invalid_rules.as_str()), false),
                 ("cat /etc/os-release", Some(rules.as_str()), true),
-                ("apt-get install -y vim", Some(rules.as_str()), mode == ApprovalMode::Automatic),
+                ("custom-service --version", Some(rules.as_str()), mode == ApprovalMode::Automatic),
             ] {
                 if let Some(file) = file {
                     std::fs::write(&path, file).unwrap();
@@ -1073,7 +1035,7 @@ mod tests {
                         assert_eq!(record.approval_mode, Some(ApprovalMode::Automatic));
                     } else {
                         assert_eq!(record.status, "waiting_approval");
-                        decide(&state, "request", "message", "step", &record.approval_id.unwrap(), false).unwrap();
+                        decide(&state, "request", "message", "step", &record.approval_id.unwrap(), ApprovalDecision::Deny).unwrap();
                     }
                     ack.send(Ok(())).unwrap();
                     if !expected_auto {

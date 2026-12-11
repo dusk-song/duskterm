@@ -56,11 +56,11 @@ const remaining = tool => Math.max(0, Math.ceil(((tool.approvalExpiresAt || 0) -
 const canDecide = tool => tool.status === 'waiting_approval' && !!tool.approvalId && remaining(tool) > 0 && props.requestId
   && ai.active?.requestId === props.requestId && !ai.active.cancelRequested && !security.isLocked && !responding.value;
 const sensitive = tool => findMatchedCommandInPayload(tool.arguments?.command, knowledge.sensitiveRules)?.content;
-async function decide(tool, approved) {
+async function decide(tool, approved, includeReadDirectory = false) {
   if (!canDecide(tool)) return;
   responding.value = tool.approvalId;
   try { await aiInvoke('ai_respond_tool_approval', { requestId: props.requestId, messageId: props.messageId,
-    callId: tool.callId, approvalId: tool.approvalId, approved }); }
+    callId: tool.callId, approvalId: tool.approvalId, approved, includeReadDirectory }); }
   catch (e) { responding.value = ''; toast.error(String(e)); }
 }
 function resultText(text) {
@@ -122,9 +122,11 @@ function resultText(text) {
         </template>
         <template v-if="!isExec(tool) && tool.status === 'waiting_approval'">
           <p v-if="tool.arguments?.recipient" class="approval-recipient">查询结果将发送到 {{ tool.arguments.recipient }}</p>
+          <p v-if="tool.arguments?.approvalDirectory">也可在本轮允许读取目录 {{ tool.arguments.approvalDirectory }} 及其子路径。</p>
           <div class="approval-actions">
             <Button variant="outline" size="sm" :disabled="!canDecide(tool)" @click="decide(tool, false)">拒绝</Button>
-            <Button size="sm" :disabled="!canDecide(tool)" @click="decide(tool, true)">{{ isEdit(tool) ? '确认写入' : '确认查询' }}</Button>
+            <Button v-if="tool.arguments?.approvalDirectory" variant="outline" size="sm" :disabled="!canDecide(tool)" @click="decide(tool, true, true)">允许读取目录</Button>
+            <Button size="sm" :disabled="!canDecide(tool)" @click="decide(tool, true)">{{ isEdit(tool) ? '确认写入' : tool.arguments?.approvalDirectory ? '仅允许此文件' : '确认查询' }}</Button>
           </div>
         </template>
         <p>{{ new Date(tool.startedAt).toLocaleString() }} · {{ (tool.elapsedMs / 1000).toFixed(1) }} 秒</p>

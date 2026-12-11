@@ -91,6 +91,7 @@ export function addDiscoveredModel(entry) {
   model.reportedContextWindow = entry.contextWindow || null;
   model.reportedMaxInputTokens = entry.maxInputTokens || null;
   model.maxOutputLimit = entry.maxOutputLimit || null;
+  if (model.maxOutputLimit) model.maxOutputTokens = Math.min(model.maxOutputTokens, model.maxOutputLimit);
   model.reportedCapabilities = { ...model.reportedCapabilities, ...entry.capabilities };
   return model;
 }
