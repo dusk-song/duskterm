@@ -215,7 +215,7 @@ export function usePanelLayout({ sshStore, activeKey, ensureSplitSession, visibl
   };
 
   const splitActive = async (direction) => {
-    if (!activeKey.value) return;
+    if (!sshStore.getSession(activeKey.value)) return;
     const panelId = activeKey.value;
     const tree = ensureTree(panelId);
     const targetId = focusedLeaf.value[panelId] || findFirstLeaf(tree) || panelId;
@@ -257,7 +257,7 @@ export function usePanelLayout({ sshStore, activeKey, ensureSplitSession, visibl
   };
 
   const closeCurrentPanel = () => {
-    if (!activeKey.value) return;
+    if (!sshStore.getSession(activeKey.value)) return;
     const panelId = activeKey.value;
     const tree = ensureTree(panelId);
     const targetId = focusedLeaf.value[panelId] || findFirstLeaf(tree);
@@ -299,7 +299,8 @@ export function usePanelLayout({ sshStore, activeKey, ensureSplitSession, visibl
     finishActiveDrag?.();
     e.preventDefault();
     e.stopPropagation();
-    const container = e.currentTarget?.parentElement;
+    const handle = e.currentTarget;
+    const container = handle?.parentElement;
     if (!container) return;
     const rootRect = container.getBoundingClientRect();
     const rect = layoutBounds ? {
@@ -317,6 +318,7 @@ export function usePanelLayout({ sshStore, activeKey, ensureSplitSession, visibl
       .map((element) => [element, element.style.cssText]);
     const previousCursor = document.body.style.cursor;
     const previousUserSelect = document.body.style.userSelect;
+    handle.classList.add('is-dragging');
     dragGestureActive = true;
     notifyLayoutDragging(true);
     let rafId = null;
@@ -362,6 +364,7 @@ export function usePanelLayout({ sshStore, activeKey, ensureSplitSession, visibl
       window.removeEventListener('blur', onUp);
       document.body.style.cursor = previousCursor;
       document.body.style.userSelect = previousUserSelect;
+      handle.classList.remove('is-dragging');
 
       if (rafId !== null) {
         cancelAnimationFrame(rafId);

@@ -4,6 +4,7 @@ version = "1.2.6"
 description = "跨平台SSH/Telnet/Serial终端，基于Tauri和Rust开发，支持SFTP文件传输"
 authors = ["xiaosong <yushan00514@gmail.com>"]
 edition = "2021"
+rust-version = "1.97.1"
 license = "MIT"
 repository = "https://github.com/dusk-song/duskterm.git"
 homepage = "https://github.com/dusk-song/duskterm"
@@ -26,8 +27,16 @@ tokio = { version = "1", features = [
   "net",
   "io-util",
   "macros",
+  "process",
 ] }
 anyhow = "1"
+rig = { package = "rig-core", version = "=0.47.2", default-features = false, features = ["reqwest", "native-tls"] }
+rig-memory = "=0.47.2"
+rig-agent = { version = "=0.47.2", default-features = false }
+rig-reqwest = { version = "=0.47.2", default-features = false, features = ["native-tls", "socks"] }
+futures = "0.3"
+url = "2"
+keyring = { version = "3.6.3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
 uuid = { version = "1.10.0", features = ["v4"] }
 crossbeam-channel = "0.5"
 tauri = { version = "2", features = ["protocol-asset"] }
@@ -35,6 +44,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1"
 aes-gcm = "0.10.3"
 base64 = "0.22.1"
 sha2 = "0.10.8"
@@ -45,6 +55,10 @@ zeroize = "1.7.0"
 serialport = "4.7.0"
 encoding_rs = "0.8"
 rusqlite = { version = "0.40", features = ["bundled"] }
+redis = { version = "1.8.2", default-features = false, features = ["cluster-async", "script", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+# redis-rs leaves the Rustls crypto provider and TLS 1.2 opt-in to the application.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
+rmp-serde = "1"
 portable-pty = "0.9.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 webp = "0.3"
@@ -61,6 +75,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 drag = "2.1.1"
+tempfile = "3"
 windows = { version = "0.52", features = [
   "implement",
   "Win32_Foundation",
@@ -77,6 +92,8 @@ windows = { version = "0.52", features = [
 ] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }

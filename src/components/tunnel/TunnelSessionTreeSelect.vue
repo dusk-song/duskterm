@@ -1,4 +1,5 @@
 <script setup>
+import '@/components/ui/dialog/management-dialog.css';
 import Button from '@/components/ui/button/Button.vue';
 import { ChevronDown, ChevronRight, Folder, Server } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
@@ -19,6 +20,7 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  compact: Boolean,
   disabled: Boolean,
 });
 
@@ -26,6 +28,8 @@ const emit = defineEmits(['update:modelValue']);
 
 const open = ref(false);
 const expandedGroups = ref(new Set());
+const selectableSessions = computed(() => (props.sessions ?? []).filter((session) =>
+  typeof session?.id === 'string' && session.id.trim()));
 
 function createGroupNode(title, path) {
   return {
@@ -39,7 +43,7 @@ function createGroupNode(title, path) {
 const treeRoot = computed(() => {
   const root = createGroupNode('', '');
   const order = new Map((props.groupOrder || []).map((group, index) => [String(group), index]));
-  const sessions = [...(props.sessions || [])].sort((left, right) => {
+  const sessions = [...selectableSessions.value].sort((left, right) => {
     const leftGroup = String(left.group || '');
     const rightGroup = String(right.group || '');
     const leftOrder = order.has(leftGroup) ? order.get(leftGroup) : Number.MAX_SAFE_INTEGER;
@@ -108,7 +112,7 @@ const visibleRows = computed(() => {
 });
 
 const selectedSession = computed(() =>
-  (props.sessions || []).find((session) => session.id === props.modelValue) || null,
+  selectableSessions.value.find((session) => session.id === props.modelValue) || null,
 );
 
 const selectedLabel = computed(() => {
@@ -138,7 +142,7 @@ function selectSession(sessionId) {
       <Button
         v-bind="$attrs"
         type="button"
-        size="default"
+        :size="compact ? 'sm' : 'default'"
         variant="outline"
         class="w-full justify-between border-input bg-[var(--app-input-bg)] font-normal"
         :disabled="disabled"

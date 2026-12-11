@@ -385,6 +385,8 @@ onUnmounted(() => {
 .knowledge-toolbar {
   gap: 6px;
   min-width: 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--app-panel-divider);
   padding: 0;
 }
 

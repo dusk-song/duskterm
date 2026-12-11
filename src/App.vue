@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { confirm } from '@/composables/useConfirm';
 import { toast } from '@/composables/useToast';
-import { Code2, Server, Trash2, Usb } from '@lucide/vue';
+import { Code2, Database, Server, Trash2, Usb } from '@lucide/vue';
 import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 
 // ── Lazy-loaded heavy components for faster initial paint ──
@@ -27,6 +27,7 @@ const FileManager = defineAsyncComponent(() => import('./components/sftp/FileMan
 const TransferPanel = defineAsyncComponent(() => import('./components/app-shell/TransferPanel.vue'));
 const LockScreen = defineAsyncComponent(() => import('./components/app-shell/LockScreen.vue'));
 // ResponsiveMenuBar removed — native OS menu handles all menu bar functionality
+const AiPanel = defineAsyncComponent(() => import('./components/ai/AiPanel.vue'));
 const CommandKnowledgePanel = defineAsyncComponent(() => import('./components/knowledge/CommandKnowledgePanel.vue'));
 const SessionList = defineAsyncComponent(() => import('./components/session/SessionList.vue'));
 const SessionModal = defineAsyncComponent(() => import('./components/session/SessionModal.vue'));
@@ -44,8 +45,11 @@ import { useTerminalPanels } from './composables/useTerminalPanels';
 import { useTheme } from './composables/useTheme';
 import { useWindowInteraction } from './composables/useWindowInteraction';
 import { createSessionBooleanState, resolveFocusedSessionId } from './utils/sftpPanelState';
+import { useAiStore } from './stores/ai';
+import { useSecurityStore } from './stores/security';
 import { useTransfersStore } from './stores/transfers';
 import { useSshStore } from './stores/ssh';
+import { isRedisProfile, useRedisStore } from './stores/redis';
 import { invokeCommand, listenEvent } from './utils/ipc';
 import { normalizeMouseBindingEvent } from './utils/keybindings';
 import { loadMainUiSettings, normalizeMainUiSettings, saveMainUiSettings } from './utils/mainUi';
@@ -61,7 +65,13 @@ const createOpenedMountState = (visible) => {
 };
 
 const sshStore = useSshStore();
+const redisStore = useRedisStore();
 const transferStore = useTransfersStore();
+const aiStore = useAiStore();
+const securityStore = useSecurityStore();
+watch(() => securityStore.isLocked, locked => {
+  if (locked) void aiStore.suspend().catch(error => { aiStore.error = String(error); });
+}, { flush: 'sync' });
 const { theme, setTheme } = useTheme();
 
 // Native menu handling removed — CustomTitlebar handles menus directly
@@ -89,14 +99,11 @@ onApp('app:open-session-list', () => {
   sshStore.loadSavedSessions();
 });
 onApp('app:disconnect-current', () => {
-  if (activeKey.value) {
-    sshStore.removeSession(activeKey.value);
-  }
+  if (activeKey.value) void closeWorkspacePanel(activeKey.value);
 });
 onApp('app:disconnect-all', () => {
   window.dispatchEvent(new CustomEvent('app:sync-input-stop'));
-  const ids = [...(sshStore.sessions || [])].map((session) => session.id);
-  ids.forEach((id) => sshStore.removeSession(id));
+  void closeWorkspacePanels();
 });
 onApp('app:open-settings', () => { isSettingsVisible.value = true; });
 onApp('menu:file_prefs', () => { isSettingsVisible.value = true; });
@@ -104,7 +111,7 @@ onApp('app:theme-change', (e) => {
   setTheme(e.detail);
 });
 onApp('app:open-tunnel', () => {
-  preferredTunnelSessionId.value = activeKey.value || '';
+  preferredTunnelSessionId.value = activeSftpWorkspaceId.value;
   isTunnelModalVisible.value = true;
 });
 onApp('app:open-tool-panels', () => {
@@ -127,6 +134,8 @@ onApp('app:toggle-tool-sessions', () => {
 onApp('app:toggle-tool-sftp', () => {
   toggleSftpPanel();
 });
+function toggleAiPanel() { activeToolPanel.value = activeToolPanel.value === 'ai' ? null : 'ai'; }
+onApp('app:toggle-tool-ai', toggleAiPanel);
 onApp('app:toggle-tool-knowledge', () => {
   toggleCommandKnowledgePanel();
 });
@@ -161,12 +170,13 @@ onApp('app:edit-active-session', () => {
   openActiveSessionEditor();
 });
 onApp('app:terminal-find', () => {
-  if (!activeKey.value) {
-    toast.info('当前没有激活会话');
+  const sessionId = focusedTerminalRuntimeId.value;
+  if (!sessionId) {
+    toast.info('当前没有可用的终端会话');
     return;
   }
   window.dispatchEvent(new CustomEvent('term:find', {
-    detail: { sessionId: activeKey.value }
+    detail: { sessionId }
   }));
 });
 onApp('app:close-current-panel', () => {
@@ -202,6 +212,10 @@ const showSessionModal = (sessionData = null) => {
 };
 
 async function openSavedSessionEditor(sessionData) {
+  if (isRedisProfile(sessionData)) {
+    showSessionModal(sessionData);
+    return;
+  }
   if (!sessionData?.id) {
     showSessionModal(sessionData);
     return;
@@ -216,6 +230,10 @@ async function openSavedSessionEditor(sessionData) {
   }
 }
 const isSessionModalVisible = ref(false);
+async function finishRedisProfileEditor(profile) {
+  await sshStore.loadSavedSessions({ force: true });
+  if (profile) redisStore.open(profile);
+}
 const isTunnelModalVisible = ref(false);
 const isSessionModalMounted = createOpenedMountState(isSessionModalVisible);
 const isTunnelModalMounted = createOpenedMountState(isTunnelModalVisible);
@@ -225,6 +243,15 @@ const showSessionPanel = ref(false);
 const sftpPanelVisibility = createSessionBooleanState(false);
 let getActiveSftpWorkspaceId = () => '';
 const activeToolPanel = ref(null);
+const showAiPanel = computed(() => activeToolPanel.value === 'ai');
+const aiMaximized = ref(false);
+const isAiMounted = createOpenedMountState(showAiPanel);
+watch(activeToolPanel, () => { aiMaximized.value = false; });
+onApp('keydown', (event) => {
+  if (event.key === 'Escape' && aiMaximized.value && !isAnyModalOpen.value) {
+    aiMaximized.value = false; event.preventDefault(); event.stopPropagation();
+  }
+});
 const transferPanelVisible = ref(false);
 const transferPanelExpanded = ref(false);
 const toggleTransferPanelVisibility = () => {
@@ -277,6 +304,9 @@ const notifyTerminalLayoutDragging = (dragging, options = {}) => {
 const notifyTerminalLayoutResize = () => {
   window.dispatchEvent(new CustomEvent('terminal-layout-resize'));
 };
+watch(aiMaximized, maximized => {
+  if (!maximized) nextTick(notifyTerminalLayoutResize);
+});
 
 watch(showSftpPanel, () => {
   const sessionId = getActiveSftpWorkspaceId();
@@ -304,10 +334,10 @@ const workspaceRef = ref(null);
 const workspaceWidth = ref(0);
 const leftColumnWidth = ref(360);
 const toolPanelWidth = ref(440);
-const isDraggingColumn = ref(false);
+const draggingColumn = ref(null);
 let finishWorkspaceResize = null;
 const workspaceSeparatorSize = 4;
-const workspaceGridGap = 6;
+const workspaceGridGap = 2;
 const workspaceGridPaddingX = 8;
 const leftColumnMinWidth = 280;
 const rightColumnMinWidth = 320;
@@ -317,6 +347,7 @@ let _measureWorkspaceRaf = null;
 const measureWorkspace = () => {
   const tracksWorkspaceWidth = (
     showSessionPanel.value
+    || showAiPanel.value
     || showCommandKnowledgePanel.value
     || showActiveSftpPanel.value
   );
@@ -334,7 +365,7 @@ const measureWorkspace = () => {
 
 const hasWorkspaceLeftPanels = computed(() => showSessionPanel.value);
 const hasWorkspaceRightPanel = computed(() => (
-  showCommandKnowledgePanel.value || showActiveSftpPanel.value
+  showAiPanel.value || showCommandKnowledgePanel.value || showActiveSftpPanel.value
 ));
 
 const workspaceContentWidth = (width = workspaceWidth.value) => {
@@ -418,7 +449,7 @@ const startWorkspaceResize = (axis, event) => {
   const previousCursor = document.body.style.cursor;
   const previousUserSelect = document.body.style.userSelect;
 
-  isDraggingColumn.value = true;
+  draggingColumn.value = axis;
   notifyTerminalLayoutDragging(true, { source: 'workspace-column', deferFit: true });
   document.body.style.cursor = 'col-resize';
   document.body.style.userSelect = 'none';
@@ -501,7 +532,7 @@ const startWorkspaceResize = (axis, event) => {
     window.removeEventListener('blur', onMouseUp);
     document.body.style.cursor = previousCursor;
     document.body.style.userSelect = previousUserSelect;
-    isDraggingColumn.value = false;
+    draggingColumn.value = null;
 
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
@@ -536,6 +567,7 @@ const resizeWorkspaceByKey = (axis, event) => {
 };
 
 const workspaceGridStyle = computed(() => {
+  if (aiMaximized.value) return { gridTemplateColumns: 'minmax(0, 1fr)', gridTemplateRows: 'minmax(0, 1fr)' };
   const widthState = getWorkspaceWidthState();
   const { hasLeft, hasRight } = widthState;
 
@@ -693,14 +725,20 @@ async function reconnectCurrentSessionFromMenu() {
     toast.info('当前没有激活会话');
     return;
   }
-  await sshStore.reconnectSession(activeKey.value);
+  await reconnectSessionPanel(activeKey.value);
 }
 
 async function reconnectAllSessionsFromMenu() {
   await sshStore.reconnectAllSessions();
+  for (const id of Object.keys(redisStore.sessions)) await redisStore.connect(id);
 }
 
 function openActiveSessionEditor() {
+  const redis = redisStore.sessions[activeKey.value];
+  if (redis) {
+    showSessionModal(sshStore.savedSessions.find(profile => profile.id === redis.config.id) || redis.config);
+    return;
+  }
   const draft = buildActiveSessionDraft();
   if (!draft) {
     toast.info('当前没有可编辑的会话');
@@ -776,11 +814,17 @@ watch(() => visibleSessions.value.length === 0, refreshDailyWelcome, { immediate
 onApp('focus', refreshDailyWelcome);
 
 const duplicateSessionPanel = (panelId = activeKey.value) => {
+  const redis = redisStore.sessions[panelId];
+  if (redis) {
+    redisStore.open(sshStore.savedSessions.find(profile => profile.id === redis.config.id) || redis.config);
+    return;
+  }
   const session = sshStore.getSession(panelId);
   if (session?.config) void sshStore.connectLogicWithMeta(session.config);
 };
 const reconnectSessionPanel = (panelId = activeKey.value) => {
-  if (panelId) void sshStore.reconnectSession(panelId);
+  if (!panelId) return;
+  return redisStore.sessions[panelId] ? redisStore.connect(panelId) : sshStore.reconnectSession(panelId);
 };
 const recentSessionSettings = computed(() => mainUiSettings.value.recentSessions);
 const recentSessions = computed(() => {
@@ -792,7 +836,8 @@ const recentSessions = computed(() => {
 
 const openRecentSession = (session) => {
   if (session?.id) {
-    sshStore.connectStoredSession(session.id);
+    if (isRedisProfile(session)) redisStore.open(session);
+    else sshStore.connectStoredSession(session.id);
   }
 };
 
@@ -801,6 +846,7 @@ const getRecentSessionIcon = (session) => {
   const protocol = String(session?.protocol || 'ssh').toLowerCase();
   if (protocol === 'telnet') return Server;
   if (protocol === 'serial') return Usb;
+  if (protocol === 'redis') return Database;
   return Code2;
 };
 const clearRecentSessionHistory = async () => {
@@ -833,11 +879,30 @@ const {
   visibleSessions
 });
 
-const focusedTerminalRuntimeId = computed(() => resolveFocusedSessionId(activeKey.value, focusedLeaf.value));
-const activeSftpWorkspaceId = computed(() => activeKey.value || '');
+async function closeWorkspacePanel(id) {
+  if (!redisStore.sessions[id]) {
+    removePanelRoot(id);
+    return true;
+  }
+  try {
+    return await redisStore.close(id);
+  } catch (error) {
+    toast.error(String(error));
+    return false;
+  }
+}
+
+async function closeWorkspacePanels() {
+  for (const { id } of [...visibleSessions.value]) {
+    if (!await closeWorkspacePanel(id)) break;
+  }
+}
+
+const activeSftpWorkspaceId = computed(() => sshStore.getSession(activeKey.value)?.id || '');
+const focusedTerminalRuntimeId = computed(() => resolveFocusedSessionId(activeSftpWorkspaceId.value, focusedLeaf.value));
 const activeSessionSupportsSftp = computed(() => {
   const session = sshStore.getSession(activeKey.value);
-  return String(session?.config?.protocol || 'ssh').toLowerCase() === 'ssh';
+  return !!session && String(session.config?.protocol || 'ssh').toLowerCase() === 'ssh';
 });
 const showActiveSftpPanel = computed(
   () => showSftpPanel.value && visibleSessions.value.length > 0 && activeSessionSupportsSftp.value
@@ -845,14 +910,14 @@ const showActiveSftpPanel = computed(
 const isSftpMounted = createOpenedMountState(showActiveSftpPanel);
 const isKnowledgeMounted = createOpenedMountState(showCommandKnowledgePanel);
 watch(
-  [showSessionPanel, showCommandKnowledgePanel, showActiveSftpPanel],
-  ([showLeft, showKnowledge, showSftp]) => {
-    if (showLeft || showKnowledge || showSftp) nextTick(measureWorkspace);
+  [showSessionPanel, showCommandKnowledgePanel, showActiveSftpPanel, showAiPanel],
+  ([showLeft, showKnowledge, showSftp, showAi]) => {
+    if (showLeft || showKnowledge || showSftp || showAi) nextTick(measureWorkspace);
   }
 );
 getActiveSftpWorkspaceId = () => activeSftpWorkspaceId.value;
 watch(activeSftpWorkspaceId, async (sessionId) => {
-  showSftpPanel.value = sftpPanelVisibility.get(sessionId);
+  if (activeToolPanel.value === null || activeToolPanel.value === 'sftp') showSftpPanel.value = sftpPanelVisibility.get(sessionId);
   await nextTick();
   if (showSftpPanel.value) {
     measureWorkspace();
@@ -861,7 +926,7 @@ watch(activeSftpWorkspaceId, async (sessionId) => {
 }, { immediate: true });
 
 function dispatchCommandKnowledgeToActiveTerminal(mode, detail = {}) {
-  const targetSessionId = focusedLeaf.value?.[activeKey.value] || activeKey.value;
+  const targetSessionId = focusedTerminalRuntimeId.value;
   if (!targetSessionId) {
     toast.info('当前没有可用的终端会话');
     return;
@@ -937,8 +1002,7 @@ const closeAllSessionsFromOverview = async () => {
   }
 
   window.dispatchEvent(new CustomEvent('app:sync-input-stop'));
-  const rootSessionIds = visibleSessions.value.map((session) => session.id);
-  rootSessionIds.forEach((sessionId) => removePanelRoot(sessionId));
+  await closeWorkspacePanels();
 };
 
 const persistMainUiSettings = (nextSettings, dispatchEvent = true) => {
@@ -1021,7 +1085,7 @@ const loadKeybindings = () => {
 const keybindingActions = {
   splitHorizontal: () => splitActive('horizontal'),
   splitVertical: () => splitActive('vertical'),
-  closeSession: () => { if (activeKey.value) removePanelRoot(activeKey.value); },
+  closeSession: () => { if (activeKey.value) void closeWorkspacePanel(activeKey.value); },
   closeSplitTerminal: () => closeCurrentPanel(),
   nextSession: () => {
     const list = visibleSessions.value;
@@ -1046,6 +1110,7 @@ const keybindingActions = {
   sftpPanel: () => { toggleSftpPanel(); },
   commandKnowledge: () => { toggleCommandKnowledgePanel(); },
   transferList: () => { toggleTransferPanelVisibility(); },
+  aiPanel: () => { toggleAiPanel(); },
   sftpParentDirectory: () => {
     if (!showActiveSftpPanel.value) return false;
     window.dispatchEvent(new CustomEvent('app:sftp-go-up'));
@@ -1307,20 +1372,22 @@ useWindowInteraction({ onResize: measureWorkspace });
       <GlobalBackground :settings="mainUiSettings.background" @availability-change="backgroundAvailable = $event" />
       <CustomTitlebar :sftp-active="showActiveSftpPanel"
         :sftp-disabled="visibleSessions.length === 0 || !activeSessionSupportsSftp"
-        :knowledge-active="showCommandKnowledgePanel"
+        :knowledge-active="showCommandKnowledgePanel" :ai-active="showAiPanel" :ai-busy="!!aiStore.active"
         :session-panel-active="showSessionPanel"
         :transfer-visible="transferPanelVisible"
         :keybindings="keybindings"
         @toggle-sftp="toggleSftpPanel"
         @toggle-transfer="toggleTransferPanelVisibility" />
-      <div class="global-toast-layer" aria-live="polite" aria-atomic="false">
-        <ToastContainer />
-      </div>
+      <Teleport to="body">
+        <div class="global-toast-layer" aria-live="polite" aria-atomic="false">
+          <ToastContainer />
+        </div>
+      </Teleport>
       <div ref="workspaceRef" class="workspace-grid main-only"
-        :class="{ 'has-left-panels': hasWorkspaceLeftPanels, 'has-right-panel': hasWorkspaceRightPanel }"
+        :class="{ 'has-left-panels': hasWorkspaceLeftPanels, 'has-right-panel': hasWorkspaceRightPanel, 'ai-maximized': aiMaximized }"
         :style="workspaceGridStyle">
         <!-- Left: Session List (inline panel, not overlay) -->
-        <div v-if="hasWorkspaceLeftPanels" class="workspace-left-stack" :style="workspaceLeftStackStyle">
+        <div v-if="hasWorkspaceLeftPanels" v-show="!aiMaximized" class="workspace-left-stack" :style="workspaceLeftStackStyle">
           <TiledPanel class="workspace-panel workspace-panel-session" :dense="true" :padded="false">
             <SessionList :width="'100%'"
               @open-create="() => { showSessionModal(null); }" @open-edit="(s) => { openSavedSessionEditor(s); }"
@@ -1329,11 +1396,12 @@ useWindowInteraction({ onResize: measureWorkspace });
         </div>
 
         <!-- Column resize handle -->
-        <div v-if="hasWorkspaceLeftPanels" class="workspace-separator workspace-separator-vertical"
+        <div v-if="hasWorkspaceLeftPanels && !aiMaximized" class="workspace-separator workspace-separator-vertical"
+          :class="{ 'is-dragging': draggingColumn === 'columns' }"
           role="separator" tabindex="0" aria-label="调整会话面板宽度" aria-orientation="vertical" :aria-valuenow="Math.round(leftColumnWidth)" @keydown="resizeWorkspaceByKey('columns', $event)"
           @mousedown="startWorkspaceResize('columns', $event)" />
 
-        <TiledPanel class="workspace-panel workspace-panel-main"
+        <TiledPanel v-show="!aiMaximized" class="workspace-panel workspace-panel-main"
           :class="{ 'is-empty': visibleSessions.length === 0 }"
           :dense="true" :padded="false" aria-label="主界面面板">
           <div class="main-panel-body">
@@ -1372,7 +1440,7 @@ useWindowInteraction({ onResize: measureWorkspace });
             <TerminalPanelManager v-else :panels="visibleSessions" :active-panel-id="activeKey"
               :split-trees="splitTrees" :focused-leaf="focusedLeaf" :resolve-tree="ensureTree"
               :on-split-drag="startSplitDrag" :on-set-focused="setFocused" @activate="setActivePanel"
-              @close-panel="removePanelRoot" @duplicate-panel="duplicateSessionPanel"
+              @close-panel="closeWorkspacePanel" @duplicate-panel="duplicateSessionPanel"
               @reconnect-panel="reconnectSessionPanel" @move-panel="movePanel" />
 
             <DesktopPet :settings="desktopPetSettings" :suspend="isAnyModalOpen"
@@ -1381,12 +1449,14 @@ useWindowInteraction({ onResize: measureWorkspace });
           </div>
         </TiledPanel>
 
-        <div v-if="hasWorkspaceRightPanel" class="workspace-separator workspace-separator-vertical"
+        <div v-if="hasWorkspaceRightPanel && !aiMaximized" class="workspace-separator workspace-separator-vertical"
+          :class="{ 'is-dragging': draggingColumn === 'tool' }"
           role="separator" tabindex="0" aria-label="调整工具面板宽度" aria-orientation="vertical" :aria-valuenow="Math.round(toolPanelWidth)" @keydown="resizeWorkspaceByKey('tool', $event)"
           @mousedown="startWorkspaceResize('tool', $event)" />
 
         <TiledPanel v-show="hasWorkspaceRightPanel" class="workspace-panel workspace-panel-tool" :dense="true"
-          :padded="false" :aria-label="showActiveSftpPanel ? 'SFTP 文件管理' : '命令知识库'">
+          :padded="false" :aria-label="showActiveSftpPanel ? 'SFTP 文件管理' : showAiPanel ? '智能助手' : '命令知识库'">
+            <AiPanel v-if="isAiMounted" v-show="showAiPanel" :visible="showAiPanel" :terminal-session-id="focusedTerminalRuntimeId" :maximized="aiMaximized" @maximize="aiMaximized = !aiMaximized" @close="activeToolPanel = null" />
             <FileManager v-if="isSftpMounted" v-show="showActiveSftpPanel"
               :sessionId="activeSftpWorkspaceId" :follow-session-id="focusedTerminalRuntimeId"
               :visible="showActiveSftpPanel" @close="showSftpPanel = false" />
@@ -1402,7 +1472,7 @@ useWindowInteraction({ onResize: measureWorkspace });
 
       <!-- Session Modal -->
       <SessionModal v-if="isSessionModalMounted" v-model:visible="isSessionModalVisible"
-        :sessionData="currentEditSession" />
+        :sessionData="currentEditSession" @redis-saved="finishRedisProfileEditor" />
 
       <TunnelModal v-if="isTunnelModalMounted" v-model:visible="isTunnelModalVisible"
         :preferred-session-id="preferredTunnelSessionId" />
@@ -1411,7 +1481,7 @@ useWindowInteraction({ onResize: measureWorkspace });
       <SettingsModal v-if="isSettingsMounted" v-model:visible="isSettingsVisible" />
 
       <SyncInputModal v-if="isSyncInputMounted" v-model:visible="isSyncInputVisible"
-        :active-key="activeKey" :sync-channels="syncChannels"
+        :active-key="activeSftpWorkspaceId" :sync-channels="syncChannels"
         :selected-channel-id="selectedSyncChannelId"
         :replace-sync-channels="replaceSyncChannels" :clear-sync-channels="clearSyncChannels"
         :set-selected-sync-channel-id="setSelectedSyncChannelId" />
@@ -1457,11 +1527,12 @@ useWindowInteraction({ onResize: measureWorkspace });
   padding: 16px;
 }
 
+.app-shell .workspace-grid.ai-maximized > .workspace-panel-tool { margin-top: 0; height: 100%; }
 .workspace-grid {
   flex: 1;
   display: grid;
   grid-template-columns: minmax(320px, 30vw) minmax(0, 1fr);
-  gap: 6px;
+  gap: v-bind('workspaceGridGap + "px"');
   min-height: 0;
   padding: 12px;
   box-sizing: border-box;
@@ -1477,13 +1548,13 @@ useWindowInteraction({ onResize: measureWorkspace });
   height: 100vh;
   display: flex;
   flex-direction: column;
-  background: hsl(var(--background));
+  background: var(--app-workspace-bg);
   isolation: isolate;
 }
 
 .global-toast-layer {
   position: fixed;
-  z-index: calc(var(--z-chrome) - 1);
+  z-index: var(--z-toast);
   top: 52px;
   left: 50%;
   display: flex;
@@ -1496,34 +1567,28 @@ useWindowInteraction({ onResize: measureWorkspace });
   transform: translateX(-50%);
 }
 
-.app-shell > :not(.global-background):not(.global-toast-layer) { position: relative; z-index: 1; }
+.app-shell > :not(.global-background) { position: relative; z-index: 1; }
 .app-shell > .dusk-titlebar { z-index: var(--z-chrome); }
 .app-shell.has-floating-surfaces {
   --workspace-surface-bg: var(--app-panel-bg);
   --workspace-side-panel-top-offset: 0px;
-  --tb-bg: color-mix(in srgb, var(--app-bg-dialog) 78%, transparent);
+  --tb-bg: var(--workspace-surface-bg);
   --tb-border: var(--app-panel-border);
   --tb-shadow: var(--app-panel-shadow);
 }
-.app-shell.has-global-background { --workspace-surface-bg: color-mix(in srgb, var(--app-panel-bg) 78%, transparent); }
-.app-shell.has-floating-surfaces:not(.has-global-background) .workspace-panel { box-shadow: none; }
 .app-shell.has-global-background {
+  --workspace-surface-bg: color-mix(in srgb, var(--app-panel-bg) 78%, transparent);
+  --workspace-split-gap-bg: transparent;
   background: transparent;
 }
+.app-shell.has-floating-surfaces:not(.has-global-background) .workspace-panel { box-shadow: none; }
 .app-shell.has-floating-surfaces .workspace-grid {
   padding: 0 4px 4px;
   background: transparent;
   box-shadow: none;
 }
-.app-shell.has-floating-surfaces .workspace-panel.tiled-panel:not(.workspace-panel-main) {
-  background: var(--workspace-surface-bg);
-}
-.app-shell.has-floating-surfaces .workspace-panel-main.tiled-panel {
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
-}
 .app-shell.has-floating-surfaces .workspace-panel-main.tiled-panel.is-empty {
+  background: transparent;
   border-color: transparent;
   box-shadow: none;
 }
@@ -1616,8 +1681,20 @@ useWindowInteraction({ onResize: measureWorkspace });
   opacity: 1;
 }
 .workspace-separator::before { content: ''; position: absolute; inset: 0 -3px; }
-.workspace-separator::after { content: ''; position: absolute; inset: 8px 1px; border-radius: 2px; background: transparent; }
-.workspace-separator:hover::after, .workspace-separator:focus-visible::after { background: var(--app-focus-border); }
+.workspace-separator::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 1px;
+  height: 26px;
+  max-height: 100%;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: var(--app-panel-resize-handle);
+  pointer-events: none;
+}
+.workspace-separator:is(:hover, :focus-visible, .is-dragging)::after { background: var(--app-focus-border); }
 
 .workspace-separator-vertical {
   width: 4px;
@@ -1826,70 +1903,6 @@ html.dark .empty-left {
 
 .custom-tab-label:active {
   cursor: grabbing;
-}
-
-.terminal-split {
-  height: 100%;
-  display: flex;
-  gap: 0;
-}
-
-.terminal-split.split-vertical {
-  flex-direction: row;
-}
-
-.terminal-split.split-horizontal {
-  flex-direction: column;
-}
-
-.terminal-split .split-pane {
-  flex: 0 0 auto;
-  min-width: 0;
-  min-height: 0;
-  border-right: 1px solid var(--app-border-shadow);
-  border-bottom: 1px solid var(--app-border-shadow);
-}
-
-.split-leaf {
-  flex: 1 1 auto;
-  height: 100%;
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-}
-
-.terminal-split.split-vertical .split-pane:last-child {
-  border-right: none;
-}
-
-.terminal-split.split-horizontal .split-pane:last-child {
-  border-bottom: none;
-}
-
-.split-divider {
-  background: var(--app-bg-dialog);
-  position: relative;
-  z-index: 5;
-  flex: 0 0 auto;
-}
-
-.divider-vertical {
-  width: 6px;
-  cursor: col-resize;
-  border-left: 1px solid var(--app-border-shadow);
-  border-right: 1px solid var(--app-border-light);
-}
-
-.divider-horizontal {
-  height: 6px;
-  cursor: row-resize;
-  border-top: 1px solid var(--app-border-shadow);
-  border-bottom: 1px solid var(--app-border-light);
-}
-
-.split-focused {
-  /* outline: 1px solid var(--app-selection-bg); */
-  outline-offset: -1px;
 }
 
 .resize-handle {

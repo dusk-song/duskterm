@@ -9,7 +9,7 @@ use crate::{
         FileEntry, SftpAppState, SftpLsPagedResult, SftpOpenTextFileResult, SftpSaveTextFileResult,
         SftpStreamBridge, SshConfig as SftpConfig,
     },
-    ssh::{SerialControlRequest, SerialControlResponse, SshConfig},
+    ssh::{self, SerialControlRequest, SerialControlResponse, SshConfig},
     storage::SharedStorageState,
     terminal_transfer::{TerminalTransferControl, TerminalTransferSelection},
     tunnel::{self, TunnelInfo, TunnelRequest, TunnelState},
@@ -139,6 +139,55 @@ impl SessionSupervisor {
             .ok_or_else(|| "Session runtime not found".to_string())
     }
 
+    // Queries reuse the authenticated root connection; never create or reconnect one.
+    pub(crate) fn ai_ssh_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(crate::ssh::SharedSshSessionSlot, String), String> {
+        let actor = self.get_actor(session_id)?;
+        let handles = actor.terminal_handles.lock().map_err(|_| "终端状态不可用")?;
+        let handle = handles
+            .get(session_id)
+            .filter(|handle| handle.is_live())
+            .ok_or("SSH 终端已关闭")?;
+        if handle
+            .shared_session
+            .lock()
+            .map_err(|_| "SSH 状态不可用")?
+            .is_none()
+        {
+            return Err("当前会话不是已连接的 SSH 会话".into());
+        }
+        let identity = handle.ssh_diagnostic_identity.clone().ok_or("SSH 终端缺少连接标识")?;
+        Ok((handle.shared_session.clone(), identity))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn ai_cmd_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(tokio::sync::mpsc::UnboundedSender<()>, std::path::PathBuf), String> {
+        // A local split has its own PTY and directory, under the workspace actor.
+        let terminals: Vec<_> = self
+            .actors
+            .lock()
+            .map_err(|_| "终端状态不可用")?
+            .values()
+            .map(|actor| actor.terminal_handles.clone())
+            .collect();
+        for terminals in terminals {
+            let handles = terminals.lock().map_err(|_| "终端状态不可用")?;
+            if let Some(handle) = handles.get(session_id) {
+                if !handle.is_live() || handle.close_tx.is_closed() {
+                    return Err("本地 CMD 终端已关闭".into());
+                }
+                let directory = handle.local_cmd_directory.clone().ok_or("当前会话不是本地 CMD")?;
+                return Ok((handle.close_tx.clone(), directory));
+            }
+        }
+        Err("本地 CMD 终端已关闭".into())
+    }
+
     fn get_or_spawn_actor(&self, session_id: &str) -> SessionActorHandle {
         let pending_ssh_hostkey = self.ssh_hostkey_decision(session_id);
         let pending_sftp_hostkey = self.sftp_hostkey_decision(session_id);
@@ -177,6 +226,18 @@ impl SessionSupervisor {
 
     fn ssh_hostkey_decision(&self, session_id: &str) -> SharedHostkeyDecision {
         Self::hostkey_decision(&self.pending_ssh_hostkeys, session_id)
+    }
+
+    pub(crate) async fn connect_database_ssh(
+        &self,
+        app: AppHandle,
+        config: ssh::SshConfig,
+    ) -> Result<ssh::SharedTunnelSshConnection, String> {
+        let id = format!("redis-ssh-{}", uuid::Uuid::new_v4());
+        let pending = self.ssh_hostkey_decision(&id);
+        let result = ssh::connect_shared_ssh_runtime(app, pending, id.clone(), config, None).await;
+        self.pending_ssh_hostkeys.lock().unwrap().remove(&id);
+        result
     }
 
     fn sftp_hostkey_decision(&self, session_id: &str) -> SharedHostkeyDecision {

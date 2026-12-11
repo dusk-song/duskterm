@@ -5,11 +5,13 @@ use tauri::PhysicalSize;
 
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
+mod ai;
 mod background;
 mod connection_log;
 mod fileio;
 mod local_terminal;
 mod native_drag;
+mod redis;
 mod session;
 mod sftp;
 mod ssh;
@@ -25,6 +27,8 @@ async fn shutdown_app(app_handle: tauri::AppHandle) -> Result<(), String> {
     if SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
+    app_handle.state::<ai::AiState>().cancel_all();
+    app_handle.state::<redis::RedisState>().shutdown().await;
     let supervisor = app_handle.state::<session::supervisor::SessionSupervisor>();
     let sftp_state = app_handle.state::<sftp::SftpAppState>();
     let tunnel_state = app_handle.state::<tunnel::TunnelState>();
@@ -57,6 +61,7 @@ pub fn run() {
         .manage(terminal_output::TerminalOutputState::default())
         .manage(sftp::SftpAppState::new())
         .manage(tunnel::TunnelState::new())
+        .manage(redis::RedisState::default())
         .setup(|app| {
             let storage_state = storage::StorageState::new();
             let command_history_state = storage::command_history::CommandHistoryState::new(
@@ -70,6 +75,7 @@ pub fn run() {
                 storage::command_history::CommandHistoryState::in_memory()
                     .expect("Failed to initialize fallback command history database")
             });
+            app.manage(ai::AiState::new(&storage_state.app_dir.parent().unwrap_or(&storage_state.app_dir).join("ai.db")));
             app.manage(Arc::new(Mutex::new(storage_state)));
             app.manage(Arc::new(command_history_state));
 
@@ -91,6 +97,54 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             exit_app,
+            redis::redis_save_profile,
+            redis::redis_duplicate_profile,
+            storage::record_session_connection,
+            redis::redis_test_profile,
+            redis::redis_connect,
+            redis::redis_disconnect,
+            redis::redis_ping,
+            redis::data::redis_scan,
+            redis::data::redis_detail,
+            redis::data::redis_ttl,
+            redis::data::redis_mutate,
+            redis::data::redis_info,
+            redis::data::redis_databases,
+            redis::data::redis_cluster_nodes,
+            redis::data::redis_sentinel_nodes,
+            redis::console::redis_console,
+            redis::data::redis_preview_msgpack,
+            redis::inspect::redis_inspect,
+            redis::inspect::redis_json_set,
+            redis::batch::redis_batch,
+            ai::ai_get_settings,
+            ai::ai_model_catalog,
+            ai::ai_save_service,
+            ai::ai_delete_service,
+            ai::ai_set_default_model,
+            ai::ai_set_default_ssh_approval,
+            ai::ai_bind_ssh_approval,
+            ai::ai_probe,
+            ai::ai_list_conversations,
+            ai::ai_get_conversation,
+            ai::ai_verify_task_results,
+            ai::ai_create_workspace,
+            ai::ai_rename_workspace,
+            ai::ai_put_workspace_first,
+            ai::ai_move_conversation,
+            ai::ai_save_draft,
+            ai::ai_delete_conversation,
+            ai::ai_delete_message,
+            ai::ai_select_answer,
+            ai::ai_cancel,
+            ai::ai_send,
+            ai::ai_list_skills,
+            ai::ai_prepare_read_scope,
+            ai::ai_prepare_exec_scope,
+            ai::ai_revoke_exec_scope,
+            ai::ai_respond_tool_approval,
+            ai::ai_revoke_read_scope,
+            ai::ai_suspend,
             background::import_background_image,
             background::ensure_background_image,
             background::delete_background_image,

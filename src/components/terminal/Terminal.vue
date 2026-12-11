@@ -16,6 +16,9 @@ import { toast } from '@/composables/useToast';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { FitAddon } from '@xterm/addon-fit';
 import { describeLargeTerminalPaste } from '@/utils/terminalPaste';
+import { buildTerminalContext, supportsTerminalTextContext } from '@/utils/aiContext';
+import { captureTerminalSnapshot } from '@/utils/terminalContextSnapshot';
+import { registerTerminalContextReader } from '@/utils/terminalContextReaders';
 import { TerminalSearch } from '@/utils/terminalSearch';
 import { attachTerminalOutput, createTerminalOutput } from '@/utils/terminalOutput';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -48,7 +51,7 @@ import {
   replaceTerminalInputState,
   updateTerminalInputState,
 } from '@/utils/terminalCommandHistory';
-import { getTerminalTheme, loadTerminalThemeSettings } from '@/utils/terminalTheme';
+import { getTerminalTheme, loadTerminalThemeSettings, resolveTerminalFontChoice } from '@/utils/terminalTheme';
 
 const props = defineProps({
   sessionId: {
@@ -64,6 +67,7 @@ const props = defineProps({
 const terminalWrapperRef = ref(null);
 const terminalContainer = ref(null);
 const contextMenuOpen = ref(false);
+let unregisterContextReader;
 const reconnectingAfterDisconnect = ref(false);
 const reconnectPromptShown = ref(false);
 const sshStore = useSshStore();
@@ -197,6 +201,12 @@ const currentSession = computed(() => sshStore.sessions.find(s => s.id === props
 const sessionName = computed(() => currentSession.value?.name || 'Unknown');
 const isSerialSession = computed(() => String(currentSession.value?.config?.protocol || '').toLowerCase() === 'serial');
 const isLocalSession = computed(() => String(currentSession.value?.config?.protocol || '').toLowerCase() === 'local');
+const canShareContext = computed(() => !!currentSession.value && supportsTerminalTextContext(currentSession.value.config?.protocol));
+function terminalContextSource() {
+  const source = currentSession.value;
+  return { id: props.sessionId, name: source?.name, protocol: source?.config?.protocol,
+    shell: source?.config?.local_shell_name || source?.config?.local_profile };
+}
 const serialLocalEchoEnabled = computed(() => currentSession.value?.config?.serial_local_echo === true);
 const serialReceiveLineEnding = computed(() => String(
   currentSession.value?.config?.serial_receive_line_ending || 'none'
@@ -553,6 +563,7 @@ async function sendData(data) {
   if (terminalTransferOwned.value) return false;
   const session = currentSession.value;
   if (session && (session.status === 'connected' || session.status === 'connecting')) {
+    if (session.cmdCwd && /[\r\n\x03]/.test(data)) session.cmdCwd = '';
     const command = session.isSplitChild ? 'write_ssh_shell_channel' : 'write_ssh';
     const payload = session.isSplitChild
       ? { rootSessionId: session.workspaceSessionId || session.parentId, channelId: props.sessionId, data }
@@ -807,9 +818,8 @@ const SEARCH_INPUT_DEBOUNCE_MS = 100;
 const SEARCH_REFRESH_MS = 250;
 const SEARCH_SELECTION_MAX_LENGTH = 512;
 const terminalThemeSettings = ref(loadTerminalThemeSettings());
-const CJK_MONO_FALLBACK_FONTS = '"Sarasa Mono SC", "Microsoft YaHei Mono", "SimSun", monospace';
-const TERMINAL_DEFAULT_FONT = '"Maple Mono"';
-const TERMINAL_FONT_FALLBACKS = '"Cascadia Mono", "Courier New", ' + CJK_MONO_FALLBACK_FONTS;
+const TERMINAL_MONO_FONTS = '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono"';
+const TERMINAL_CJK_FONTS = '"Sarasa Mono SC", "Microsoft YaHei Mono", "Microsoft YaHei"';
 
 const focusTerminalSurface = () => {
   if (!term) return;
@@ -878,18 +888,15 @@ const safeUnlisten = (unlisten) => {
   }
 };
 
-const normalizeTerminalFontFamily = (configuredFontFamily) => {
-  const value = String(configuredFontFamily || '').trim();
-  if (!value || value === 'Consolas' || value === '"Consolas"' || value === "'Consolas'") {
-    return TERMINAL_DEFAULT_FONT;
-  }
-  if (value.includes(',') || value.startsWith('"') || value.startsWith("'")) return value;
-  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
-};
-
 const buildTerminalFontFamily = (configuredFontFamily) => {
-  const primary = normalizeTerminalFontFamily(configuredFontFamily);
-  return `${primary}, ${TERMINAL_FONT_FALLBACKS}`;
+  const value = resolveTerminalFontChoice(configuredFontFamily);
+  if (value === 'default') {
+    if (isDark.value) return `"Maple Mono", ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, monospace`;
+    return getComputedStyle(document.documentElement).getPropertyValue('--font-mono-system').trim() || 'monospace';
+  }
+  const isFormatted = value.includes(',') || value.startsWith('"') || value.startsWith("'");
+  const primary = !isFormatted && /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
+  return `${primary}, ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, "Maple Mono", monospace`;
 };
 
 const refreshTerminalSurface = (fit = true, repaint = false) => {
@@ -917,8 +924,11 @@ const refreshTerminalSurface = (fit = true, repaint = false) => {
 const applyTerminalTextRendering = (config = {}) => {
   if (!term) return;
   const fontFamily = buildTerminalFontFamily(config.font_family);
-  term.options.fontFamily = fontFamily;
-  terminalWrapperRef.value?.style.setProperty('--terminal-font-family', fontFamily);
+  const wrapperStyle = terminalWrapperRef.value?.style;
+  const fontChanged = term.options.fontFamily !== fontFamily;
+  if (!fontChanged && wrapperStyle?.getPropertyValue('--terminal-font-family') === fontFamily) return;
+  if (fontChanged) term.options.fontFamily = fontFamily;
+  wrapperStyle?.setProperty('--terminal-font-family', fontFamily);
   refreshTerminalSurface(true, true);
 };
 
@@ -981,6 +991,7 @@ const handleGlobalBackgroundAvailabilityChanged = () => requestAnimationFrame(ap
 
 watch(isDark, () => {
   applyTerminalTheme();
+  applyTerminalTextRendering(currentSession.value?.config);
 });
 
 const recordCommandHistory = (command, source = 'terminal') => {
@@ -1621,6 +1632,7 @@ const searchError = ref('');
 let searchInputDebounceTimer = null;
 let searchRefreshTimer = null;
 let searchUiToken = 0;
+let searchRevealToken = null;
 let searchFocusToken = 0;
 let searchAddon = null;
 const searchDecorations = {
@@ -1648,6 +1660,7 @@ const cancelSearchScheduling = () => {
   clearTimeout(searchRefreshTimer);
   searchRefreshTimer = null;
   searchUiToken++;
+  searchRevealToken = null;
 };
 const scheduleSearchRefresh = () => {
   if (!props.active || !searchVisible.value || !hasValidSearchKeyword()) return;
@@ -1656,6 +1669,10 @@ const scheduleSearchRefresh = () => {
   if (searchRefreshTimer) return;
   searchRefreshTimer = setTimeout(() => {
     searchRefreshTimer = null;
+    if (searchInputDebounceTimer || searchRevealToken !== null) {
+      scheduleSearchRefresh();
+      return;
+    }
     void performSearch(0, { reveal: false });
   }, SEARCH_REFRESH_MS);
 };
@@ -1825,17 +1842,23 @@ function toggleSearchOption(optionKey) {
 async function performSearch(direction = 0, { reveal = true } = {}) {
   if (!searchAddon || !hasValidSearchKeyword()) return;
   const token = ++searchUiToken;
+  if (reveal) searchRevealToken = token;
   searchResultsPending.value = true;
   searchError.value = '';
+  const canReveal = () => reveal && token === searchUiToken && props.active && searchVisible.value
+    && !!searchBarRef.value?.contains(document.activeElement);
+  const keyword = searchText.value;
+  const options = {
+    caseSensitive: searchOptions.value.matchCase,
+    regex: searchOptions.value.regex,
+    wholeWord: searchOptions.value.wholeWord,
+    decorations: searchDecorations,
+    reveal: canReveal,
+  };
   try {
-    const result = await searchAddon.find(searchText.value, {
-      caseSensitive: searchOptions.value.matchCase,
-      regex: searchOptions.value.regex,
-      wholeWord: searchOptions.value.wholeWord,
-      decorations: searchDecorations,
-      reveal: () => reveal && props.active && searchVisible.value
-        && !!searchBarRef.value?.contains(document.activeElement),
-    }, direction);
+    let result = await searchAddon.find(keyword, options, direction);
+    // A resize can cancel the worker query while the search bar still owns focus.
+    while (!result && canReveal()) result = await searchAddon.find(keyword, options, direction);
     if (token !== searchUiToken || !searchVisible.value) return;
     if (!result) { scheduleSearchRefresh(); return; }
     searchMatchCount.value = result.count;
@@ -1846,6 +1869,8 @@ async function performSearch(direction = 0, { reveal = true } = {}) {
     if (token !== searchUiToken) return;
     resetSearchStats();
     searchError.value = error.message === 'invalid-regex' ? '正则无效' : error.message;
+  } finally {
+    if (searchRevealToken === token) searchRevealToken = null;
   }
 }
 function findNext() { cancelSearchInputDebounce(); void performSearch(1); }
@@ -1943,18 +1968,6 @@ function handleKeydown(e) {
     e.preventDefault();
     e.stopPropagation();
     void handleCopy();
-    return;
-  }
-
-  if (searchVisible.value && searchInputActive && e.shiftKey && (e.key === 'j' || e.key === 'J')) {
-    e.preventDefault();
-    findPrev();
-    return;
-  }
-
-  if (searchVisible.value && searchInputActive && e.shiftKey && (e.key === 'k' || e.key === 'K')) {
-    e.preventDefault();
-    findNext();
     return;
   }
 
@@ -2342,6 +2355,19 @@ onMounted(async () => {
     term.loadAddon(new WebLinksAddon());
 
     term.attachCustomKeyEventHandler(handleTerminalCustomKeyEvent);
+
+    if (config.protocol === 'local' && config.local_profile === 'cmd') {
+      term.parser.registerOscHandler(9, payload => {
+        if (!payload.startsWith('9;')) return false;
+        const directory = payload.slice(2);
+        const session = sshStore.getSession(props.sessionId);
+        if (session && (session.status === 'connected' || session.status === 'connecting')) {
+          session.cmdCwd = /^[a-z]:[\\/]/i.test(directory) && directory.length <= 4096
+            && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(directory) ? directory : '';
+        }
+        return true;
+      });
+    }
 
     // Intercept Title Changes for Directory Tracking
     termTitleDisposable = term.onTitleChange((title) => {
@@ -2790,6 +2816,18 @@ onMounted(async () => {
     });
   }
 
+  unregisterContextReader = registerTerminalContextReader(props.sessionId, async ({ mode, lines, signal }) => {
+    const targetTerm = term;
+    const source = terminalContextSource();
+    const status = currentSession.value?.status;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (signal?.aborted) throw new DOMException('带入已取消', 'AbortError');
+    if (terminalDisposed || !props.active || targetTerm !== term || status !== currentSession.value?.status
+      || !canShareContext.value || securityStore.isLocked) throw new Error('活动终端已变化，请重新采集');
+    if (mode === 'selection') return buildTerminalContext(targetTerm.getSelection(), source);
+    const snapshot = captureTerminalSnapshot(targetTerm, { mode, lines });
+    return buildTerminalContext(snapshot.text, source, snapshot.capturedAt, snapshot.range);
+  });
   window.addEventListener('keydown', handleKeydown);
   quickCommandHandler = handleKnowledgeCommandEvent;
   window.addEventListener('command-knowledge-insert', quickCommandHandler);
@@ -2823,6 +2861,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  unregisterContextReader?.();
   terminalDisposed = true;
   pendingLargePaste.value = null;
   processTerminalInput = null;
@@ -2952,7 +2991,7 @@ onUnmounted(() => {
         <div v-if="terminalTransferOwned" class="terminal-transfer-overlay">
           ZMODEM 传输中 · 终端输入已暂停
         </div>
-      <ContextMenu @update:open="(v) => contextMenuOpen = v">
+      <ContextMenu @update:open="contextMenuOpen = $event">
         <ContextMenuTrigger class="terminal-container-wrap">
           <div ref="terminalContainer" class="terminal-container" @mousedown="focusTerminalSurface"
             @contextmenu.capture="handleTerminalContextMenu"></div>
@@ -3039,11 +3078,11 @@ onUnmounted(() => {
     </div>
 
     <!-- Search Bar -->
-    <div v-show="searchVisible" ref="searchBarRef" class="search-bar">
+    <div v-show="searchVisible" ref="searchBarRef" class="search-bar" @mousedown.stop>
       <div class="search-input-wrapper">
         <Search class="search-icon" />
         <input ref="searchInput" v-model="searchText" type="text" placeholder="查找..."
-          class="terminal-search-input" autocomplete="off" spellcheck="false" @mousedown.stop @click.stop
+          class="terminal-search-input" autocomplete="off" spellcheck="false" @click.stop
           @input="handleSearchInput" @focus="handleSearchInputFocus" @blur="handleSearchInputBlur"
           @keydown="handleSearchKeydown" />
       </div>

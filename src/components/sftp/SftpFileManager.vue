@@ -1915,7 +1915,7 @@ onUnmounted(() => {
         </div>
         <IconButton :icon="X" size="sm" aria-label="关闭面板" :action="handleClosePanel" />
       </div>
-      <Input v-model="currentPath" @keyup.enter="manualRefresh" aria-label="远程目录路径" size="sm" class="font-mono" />
+      <Input v-model="currentPath" @keyup.enter="manualRefresh" aria-label="远程目录路径" size="sm" class="fm-path font-mono" />
     </div>
 
     <ContextMenu :key="props.sessionId || 'sftp-context-menu'">
@@ -1978,7 +1978,7 @@ onUnmounted(() => {
                     <div v-if="renderedColumns.size" class="fm-cell align-right">
                       {{ row.item.__draftFolder ? '' : formatEntrySize(row.item) }}
                     </div>
-                    <div v-if="renderedColumns.modified" class="fm-cell">
+                    <div v-if="renderedColumns.modified" class="fm-cell fm-modified">
                       {{ row.item.__draftFolder ? '' : localTime(row.item) }}
                     </div>
                     <div v-if="renderedColumns.permissions" class="fm-cell fm-mono">
@@ -2086,7 +2086,7 @@ onUnmounted(() => {
 .fm-table-body:focus-visible { outline: 1px solid var(--app-focus-border); outline-offset: -1px; }
 .fm-panel-heading { display: flex; align-items: center; align-self: start; min-height: 28px; white-space: nowrap; }
 .fm-panel-heading strong { font-size: 13px; }
-.fm-selection-status { flex-shrink: 0; padding: 6px 10px; border-top: 1px solid transparent; color: var(--app-text-muted); font-size: 12px; }
+.fm-selection-status { flex-shrink: 0; padding: 6px 10px; border-top: 1px solid var(--app-panel-divider); color: var(--app-text-muted); font-size: var(--app-font-caption-size); }
 .file-manager {
   position: relative;
   display: flex;
@@ -2130,13 +2130,25 @@ onUnmounted(() => {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   background: transparent;
-  border-bottom: 1px solid transparent;
 }
 
-.fm-address-row > :deep(input[data-slot="input"]) {
+.fm-address-row::before {
+  content: '';
   grid-column: 1 / -1;
+  grid-row: 2;
+  border-bottom: 1px solid var(--app-panel-divider);
+}
+
+.fm-address-row > .fm-panel-heading,
+.fm-address-row > .fm-actions {
+  grid-row: 1;
+}
+
+.fm-path {
+  grid-column: 1 / -1;
+  grid-row: 3;
   width: 100%;
   min-width: 0;
 }
@@ -2333,7 +2345,7 @@ onUnmounted(() => {
 
 .fm-table-header {
   overflow: hidden;
-  border-bottom: 1px solid color-mix(in srgb, var(--app-border-shadow) 62%, transparent);
+  border-bottom: 1px solid var(--app-panel-divider);
   background: transparent;
 }
 
@@ -2468,6 +2480,12 @@ onUnmounted(() => {
 
 .fm-mono {
   font-family: var(--font-mono);
+}
+
+.fm-modified {
+  color: var(--app-text-secondary);
+  font-size: var(--app-font-caption-size);
+  font-variant-numeric: tabular-nums;
 }
 
 .align-right {

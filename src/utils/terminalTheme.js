@@ -19,10 +19,10 @@ const terminalThemes = {
   duskWarm: {
     name: 'DuskTerm Warm Auto',
     theme: {
-      background: '#111113',
+      background: '#121213',
       foreground: '#e4e0d8',
       cursor: '#d1b16b',
-      cursorAccent: '#111113',
+      cursorAccent: '#121213',
       selectionBackground: 'rgba(192,132,47,0.46)',
       selectionInactiveBackground: 'rgba(192,132,47,0.28)',
       black: '#111113',
@@ -46,14 +46,14 @@ const terminalThemes = {
   duskWarmLight: {
     name: 'DuskTerm Warm Light',
     theme: {
-      background: '#f1ece3',
-      foreground: '#25221f',
-      cursor: '#8a5a16',
-      cursorAccent: '#f1ece3',
+      background: '#f4f1eb',
+      foreground: '#37342f',
+      cursor: '#815820',
+      cursorAccent: '#f4f1eb',
       selectionBackground: '#d8b86f',
       selectionForeground: '#211c16',
       selectionInactiveBackground: '#ead9b4',
-      black: '#25221f',
+      black: '#37342f',
       red: '#a3483f',
       green: '#6f613a',
       yellow: '#8a5a16',
@@ -101,6 +101,12 @@ const terminalThemes = {
 };
 
 const defaultTerminalThemeSettings = getPreferenceDefaults('terminalTheme');
+
+export function resolveTerminalFontChoice(fontFamily) {
+  const value = String(fontFamily ?? '').trim();
+  // Older versions saved Maple Mono as the default for every new session.
+  return !value || value === 'default' || /^(['"]?)Maple Mono\1$/i.test(value) ? 'default' : value;
+}
 
 function resolveTerminalThemeKey(themeKey) {
   const fallback = defaultTerminalThemeSettings.theme || 'duskWarm';
