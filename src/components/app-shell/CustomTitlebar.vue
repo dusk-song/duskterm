@@ -1,5 +1,5 @@
 <script setup>
-import { Copy, FolderOpen, Sparkles, Minus, Moon, Square, Sun, X } from '@lucide/vue';
+import { BookOpen, Copy, FolderOpen, Sparkles, Minus, Moon, Square, Sun, X } from '@lucide/vue';
 import { nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { executeMenuAction } from '@/composables/useMenu';
 import { useTheme } from '@/composables/useTheme';
@@ -203,6 +203,9 @@ onUnmounted(() => {
           @toggle="emit('toggle-transfer')" />
         <IconButton :icon="FolderOpen" size="sm" tone="primary" :active="props.sftpActive"
           :disabled="props.sftpDisabled" :aria-label="`文件管理${props.keybindings.sftpPanel ? `（${props.keybindings.sftpPanel}）` : ''}`" :action="() => emit('toggle-sftp')" />
+        <IconButton :icon="BookOpen" size="sm" tone="primary" :active="props.knowledgeActive"
+          :aria-label="`命令知识库${props.keybindings.commandKnowledge ? `（${props.keybindings.commandKnowledge}）` : ''}`"
+          :action="() => executeMenuAction('view_tool_knowledge')" />
         <IconButton :icon="isDark ? Sun : Moon" size="sm"
           :aria-label="isDark ? '切换亮色主题' : '切换暗色主题'" :action="toggleTheme" />
         <IconButton :icon="Minus" size="sm" aria-label="最小化" :action="minimize" />
