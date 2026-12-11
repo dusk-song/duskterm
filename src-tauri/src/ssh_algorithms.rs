@@ -21,6 +21,8 @@ const MODERN_KEX_ALGOS: &[kex::Name] = &[
     kex::ECDH_SHA2_NISTP521,
     kex::DH_G16_SHA512,
     kex::DH_G14_SHA256,
+    // Request server-sig-algs so RSA user authentication can select SHA-2.
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
 ];
 
 const MODERN_HOST_KEY_ALGOS: &[Algorithm] = &[
