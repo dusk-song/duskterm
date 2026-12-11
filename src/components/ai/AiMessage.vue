@@ -28,7 +28,7 @@ const activity = computed(() => {
   if (props.message.deployment) return '正在起草部署计划…';
   if (props.message.task?.status === 'summarizing') return '正在整理已取得的结果…';
   const tools=props.message.tools || [];
-  if (tools.some(tool=>tool.status==='waiting_approval')) return '等待你确认命令…';
+  if (tools.some(tool=>tool.status==='waiting_approval')) return '等待你审批…';
   if (tools.some(tool=>['execute_ssh_command','execute_local_cmd'].includes(tool.name) && ['approved','running'].includes(tool.status))) return '正在处理命令…';
   return '正在生成…';
 });

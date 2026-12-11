@@ -5,7 +5,7 @@ import IconButton from '@/components/common/IconButton.vue';
 import { Button } from '@/components/ui/button';
 import TooltipHint from '@/components/ui/tooltip/TooltipHint.vue';
 import { conversationUsage } from '@/utils/aiUsage';
-import { formatTokens, modelOptions, modelRecipient, sameModelRecipient, sshApprovalOptions } from '@/utils/ai';
+import { aiToolStepName, formatTokens, modelOptions, modelRecipient, sameModelRecipient, sshApprovalOptions } from '@/utils/ai';
 import { aiInvoke, useAiStore } from '@/stores/ai';
 import { useSshStore } from '@/stores/ssh';
 import { supportsTerminalTextContext } from '@/utils/aiContext';
@@ -232,6 +232,26 @@ watch(() => store.current?.id, () => {
 const generatingHere = computed(() => !!store.active && (
   store.active.conversationId === store.current?.id || (!store.current && store.active.pendingInComposer)
 ));
+const activeApproval = computed(() => {
+  const run = store.active;
+  if (!run || run.cancelRequested) return null;
+  const message = run.snapshot?.messages.at(-1);
+  if (message?.status !== 'streaming') return null;
+  const tool = message.tools?.find(tool => tool.status === 'waiting_approval' && tool.approvalId);
+  return tool ? { conversationId: run.conversationId, requestId: run.requestId, tool } : null;
+});
+const approvalClock = ref(Date.now());
+watch(() => activeApproval.value?.tool.approvalId, (id, _, onCleanup) => {
+  if (!id) return;
+  approvalClock.value = Date.now();
+  const timer = setInterval(() => { approvalClock.value = Date.now(); }, 1000);
+  onCleanup(() => clearInterval(timer));
+}, { immediate: true });
+const approvalSeconds = computed(() => {
+  const expiresAt = activeApproval.value?.tool.approvalExpiresAt;
+  return expiresAt ? Math.max(0, Math.ceil((expiresAt - approvalClock.value) / 1000)) : null;
+});
+const pendingApproval = computed(() => approvalSeconds.value === 0 ? null : activeApproval.value);
 const draftWrites = new Map();
 const draftTimers = new Map();
 const pendingDrafts = new Map();
@@ -266,12 +286,31 @@ watch(() => store.composerRevision, () => {
   void focusComposer(store.importFocusOrigin());
 });
 onBeforeUnmount(() => { disposed = true; navigation++; void flushDrafts(); });
-async function openConversation(id) {
+async function openConversation(id, { focus = true } = {}) {
   const revision = ++navigation, origin = document.activeElement;
   await flushDrafts();
-  if (revision !== navigation) return;
+  if (revision !== navigation) return false;
   const opened = await store.open(id);
-  if (opened && revision === navigation) { historyOpen.value = false; await focusComposer(origin); }
+  if (!opened || revision !== navigation) return false;
+  historyOpen.value = false;
+  if (focus) await focusComposer(origin);
+  return revision === navigation;
+}
+async function showPendingApproval() {
+  const approval = pendingApproval.value;
+  if (!approval) return;
+  if (!generatingHere.value && !await openConversation(approval.conversationId, { focus: false })) return;
+  await nextTick();
+  const current = pendingApproval.value;
+  if (disposed || !props.visible || !generatingHere.value || current?.requestId !== approval.requestId
+    || current.tool.approvalId !== approval.tool.approvalId) return;
+  const viewport = scroller.value;
+  const step = viewport?.querySelector(`[data-ai-approval-id="${CSS.escape(approval.tool.approvalId)}"]`);
+  if (!step) return;
+  readingAnchor = null;
+  followBottom.value = false;
+  viewport.scrollTop += step.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 8;
+  step.querySelector('summary')?.focus({ preventScroll: true });
 }
 async function newConversation(workspaceId = store.workspaceId) {
   if (creating.value) return;
@@ -440,7 +479,13 @@ onMounted(async () => {
         <IconButton :icon="X" size="sm" aria-label="关闭面板" :action="() => $emit('close')" />
       </div>
     </header>
-    <div v-if="store.active && !generatingHere" class="background-status" role="status"><span>另一个对话正在生成</span><Button variant="ghost" size="sm" :disabled="!store.active.snapshot" @click="safe(() => openConversation(store.active.conversationId))">查看</Button><Button variant="ghost" size="sm" @click="safe(stopGeneration)">停止</Button></div>
+    <div v-if="store.active && !generatingHere" class="background-status" :class="{ 'approval-status': pendingApproval }">
+      <span role="status">{{ pendingApproval ? '另一个对话等待审批' : '另一个对话正在生成' }}</span>
+      <span v-if="pendingApproval && approvalSeconds !== null" class="approval-countdown">{{ approvalSeconds }} 秒</span>
+      <Button v-if="pendingApproval" variant="ghost" size="sm" @click="safe(showPendingApproval)">查看审批</Button>
+      <Button v-else variant="ghost" size="sm" :disabled="!store.active.snapshot" @click="safe(() => openConversation(store.active.conversationId))">查看</Button>
+      <Button variant="ghost" size="sm" @click="safe(stopGeneration)">停止</Button>
+    </div>
     <div ref="scroller" class="messages" @scroll="trackScroll" @wheel.passive="beginScrollGesture"
       @pointerdown="beginScrollGesture" @pointermove="event => { if (event.buttons) beginScrollGesture(); }"
       @keydown="beginScrollGesture">
@@ -462,6 +507,11 @@ onMounted(async () => {
     </div>
     <p v-if="store.error" class="error" role="alert">{{ store.error }}</p>
     <div class="composer">
+      <div v-if="generatingHere && pendingApproval" class="composer-approval approval-status">
+        <span role="status">等待审批 · {{ aiToolStepName(pendingApproval.tool) }}</span>
+        <span v-if="approvalSeconds !== null" class="approval-countdown">{{ approvalSeconds }} 秒</span>
+        <Button variant="ghost" size="sm" @click="safe(showPendingApproval)">查看审批</Button>
+      </div>
       <div v-if="terminalTarget" class="read-scope">
         <span>当前终端 · {{ terminalTarget.label }}</span>
         <DropdownMenu v-if="sshApprovalTarget" side="top" align="end" :side-offset="8" hint="自动执行仍会检查命令知识库。切换 SSH 目标后需要重新选择。">
@@ -556,6 +606,10 @@ textarea{display:block;width:100%;resize:vertical;max-height:min(200px,35cqh);mi
 
 .muted{font-size:11px;color:var(--app-text-muted);line-height:1.6}.error{margin:4px 12px;color:var(--color-destructive,#e16b6b);font-size:11px;max-height:64px;overflow:auto;overflow-wrap:anywhere}.background-status{padding:4px 12px;background:var(--app-btn-hover);font-size:11px;display:flex;align-items:center;gap:6px}
 .background-status span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.approval-status{background:var(--app-risk-warning-bg)}
+.composer-approval{display:flex;align-items:center;gap:8px;margin-bottom:6px;padding:2px 6px 2px 8px;border:1px solid var(--app-risk-warning-border);border-radius:8px}
+.composer-approval [role="status"]{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.approval-countdown{flex:none;color:var(--app-text-muted);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
 
 @container (max-height: 360px) {
   header,.background-status,.composer{padding:4px 8px}

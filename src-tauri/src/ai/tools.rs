@@ -48,6 +48,7 @@ const PREVIEW_EDIT: &str = "preview_remote_edit";
 pub(super) const APPLY_EDIT: &str = "apply_remote_edit";
 const TERMINAL_TASK_PROMPT: &str = include_str!("prompts/terminal-task.md");
 const AUTOMATIC_PROMPT: &str = include_str!("prompts/assistant.md");
+const CLARIFY_INTENT: &str = "执行会改变目标环境的操作前，判断用户要的交付物、变更范围、部署方式或访问范围是否明确。若有多种合理解释且选择会实质改变结果，或用户要求先讨论或看方案，先用聊天文本提出一个具体问题，给出建议选项及必要区别，然后结束本轮，等待用户选择或明确委托。此时不可在同一轮调用任何依赖该选择的变更工具，即使已启用自动执行。环境检查可以判断方案是否可行，不能代替用户选择。直接相关的只读检查、目标明确的操作以及不影响结果的实现细节可以继续，无需额外询问。";
 
 fn is_remote_read(name: &str) -> bool {
     matches!(name, ListDirectory::NAME | ReadText::NAME | StatPath::NAME | FIND_FILES | SEARCH_TEXT | TAIL_LOG)
@@ -1251,13 +1252,10 @@ fn stream_inner(
     let calls: Calls = Default::default();
     let model_limit = access.model_limit();
     let local = access.local_cmd();
+    let preamble = access.task_preamble().unwrap_or_else(|| SYSTEM.to_owned());
     let mut registry = ToolServer::new().owner("duskterm");
     let mut builder = AgentBuilder::new(model)
-        .preamble(
-            access
-                .task_preamble()
-                .unwrap_or_else(|| SYSTEM.to_owned()),
-        )
+        .preamble(format!("{preamble}\n\n{CLARIFY_INTENT}"))
         .max_tokens(config.max_output_tokens)
         .options(configured.options);
     let reader = access.read.clone().map(Reader::Granted)

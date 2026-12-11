@@ -5,6 +5,7 @@ import { useAiStore, aiInvoke } from '@/stores/ai';
 import { useSecurityStore } from '@/stores/security';
 import { useCommandKnowledgeStore } from '@/stores/commandKnowledge';
 import { findMatchedCommandInPayload } from '@/utils/sensitiveCommand';
+import { aiToolStepName } from '@/utils/ai';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/composables/useToast';
 const props = defineProps({ tools: { type: Array, default: () => [] }, requestId: String, messageId: String });
@@ -26,16 +27,9 @@ watch(waiting, value => {
   if (value) { timer = setInterval(() => { clock.value = Date.now(); }, 1000); void knowledge.loadEntries().catch(() => {}); }
 }, { immediate: true });
 onBeforeUnmount(() => clearInterval(timer));
-const names = { list_remote_directory: '列出目录', read_remote_text: '读取文本', stat_remote_path: '查看属性',
-  find_remote_files: '搜索文件名', search_remote_text: '搜索文本', tail_remote_log: '读取日志尾部',
-  preview_remote_edit: '预览文件修改', apply_remote_edit: '写入远程文件',
-  execute_ssh_command: '执行 SSH 命令', execute_local_cmd: '执行本地 CMD 命令',
-  run_registered_skill: '执行固定脚本', execute_registered_skill: '执行固定脚本', find_registered_skills: '查找固定脚本' };
 const states = { running: '查询中…', completed: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断', waiting_approval: '等待确认', approved: '已批准，正在准备…', denied: '已拒绝，未执行', expired: '确认过期，未执行', unknown: '远端状态未知' };
 const skillFor = tool => tool.arguments?.skill;
 const isCmd = tool => tool.name === 'execute_local_cmd' || skillFor(tool)?.targetKind === 'cmd';
-const directoryActions = { current: '核实任务目录', change: '切换任务目录', list: '列出任务目录' };
-const stepName = tool => (tool.name === 'terminal_directory' && directoryActions[tool.arguments?.action]) || names[tool.name] || tool.name;
 const isExec = tool => ['execute_ssh_command', 'run_registered_skill', 'execute_registered_skill'].includes(tool.name) || isCmd(tool);
 const isEdit = tool => tool.name === 'apply_remote_edit';
 const timeoutSecs = tool => skillFor(tool)?.timeoutSecs || 30;
@@ -72,8 +66,8 @@ function resultText(text) {
 
 <template>
   <div v-if="tools.length" class="tool-steps" aria-label="工具调用记录">
-    <details v-for="(tool, index) in tools" :key="tool.callId" class="tool-step" :open="stepOpen(tool)">
-      <summary @click.prevent="!needsApproval(tool) && stepChoices.set(tool.callId, !stepOpen(tool))"><span :class="{ running: tool.status === 'running' }">{{ index + 1 }} · {{ stepName(tool) }}</span><span>{{ tool.approvalMode === 'automatic' ? '自动执行 · ' : '' }}{{ stepStatus(tool) }}</span></summary>
+    <details v-for="(tool, index) in tools" :key="tool.callId" class="tool-step" :open="stepOpen(tool)" :data-ai-approval-id="needsApproval(tool) ? tool.approvalId : undefined">
+      <summary @click.prevent="!needsApproval(tool) && stepChoices.set(tool.callId, !stepOpen(tool))"><span :class="{ running: tool.status === 'running' }">{{ index + 1 }} · {{ aiToolStepName(tool) }}</span><span>{{ tool.approvalMode === 'automatic' ? '自动执行 · ' : '' }}{{ stepStatus(tool) }}</span></summary>
       <div v-if="stepOpen(tool)" class="tool-details">
         <p :title="tool.target">目标：{{ isCmd(tool) ? '本机 Windows CMD' : ssh.getSession(tool.target)?.name || tool.target }}</p>
         <template v-if="isExec(tool)">

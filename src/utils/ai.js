@@ -15,6 +15,19 @@ export const sshApprovalOptions = [
   { value: 'automatic', label: '自动执行' },
 ];
 
+const toolStepNames = {
+  list_remote_directory: '列出目录', read_remote_text: '读取文本', stat_remote_path: '查看属性',
+  find_remote_files: '搜索文件名', search_remote_text: '搜索文本', tail_remote_log: '读取日志尾部',
+  preview_remote_edit: '预览文件修改', apply_remote_edit: '写入远程文件',
+  execute_ssh_command: '执行 SSH 命令', execute_local_cmd: '执行本地 CMD 命令',
+  run_registered_skill: '执行固定脚本', execute_registered_skill: '执行固定脚本', find_registered_skills: '查找固定脚本',
+};
+const directoryActions = { current: '核实任务目录', change: '切换任务目录', list: '列出任务目录' };
+
+export function aiToolStepName(tool) {
+  return (tool.name === 'terminal_directory' && directoryActions[tool.arguments?.action]) || toolStepNames[tool.name] || tool.name;
+}
+
 export function createService(template = serviceTemplates[0]) {
   return { id: crypto.randomUUID(), ...template, hasKey: false,
     proxyUrl: null, timeoutSecs: 120, models: [] };
