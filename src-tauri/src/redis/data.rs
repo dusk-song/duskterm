@@ -457,7 +457,7 @@ pub async fn redis_mutate(
             && change.expected.is_none()
         || change.kind == "list"
             && matches!(change.action.as_str(), "update" | "remove")
-            && change.index.is_none_or(|index| index > u32::MAX.into())
+            && change.index.is_none_or(|index| index > u64::from(u32::MAX))
         || change.kind == "zset"
             && matches!(change.action.as_str(), "create" | "add" | "update")
             && change.score.is_none()
@@ -469,8 +469,8 @@ pub async fn redis_mutate(
     }
     if change.action == "move" {
         let adjacent = change.index.zip(change.move_to).is_some_and(|(index, target)| {
-            index <= u32::MAX.into()
-                && target <= u32::MAX.into()
+            index <= u64::from(u32::MAX)
+                && target <= u64::from(u32::MAX)
                 && index.abs_diff(target) == 1
                 && change.expected_size.is_some_and(|len| index.max(target) < len)
         });

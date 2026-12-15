@@ -551,7 +551,7 @@ impl ExecRun {
                     || (args.action != Action::List && (!listing.is_empty() || execution.truncated)) {
                     return Err("SSH 未返回可用的工作目录".into());
                 }
-                (cwd.into(), (args.action == Action::List).then(|| listing.to_owned()), execution.truncated)
+                (cwd.to_owned(), (args.action == Action::List).then(|| listing.to_owned()), execution.truncated)
             }
             #[cfg(windows)]
             Backend::Cmd(_) => {
