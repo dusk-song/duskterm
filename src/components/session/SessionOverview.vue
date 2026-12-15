@@ -1,7 +1,7 @@
 <script setup>
 import IconButton from '@/components/common/IconButton.vue';
 import { TooltipHint } from '@/components/ui/tooltip';
-import { CircleX, Code2, Search, Server, Usb, Waypoints } from '@lucide/vue';
+import { CircleX, Code2, Search, Server, Usb, Waypoints, Wrench } from '@lucide/vue';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { buildSessionDisplayNameMap, buildSessionOverviewItems } from '@/utils/sessionOverview';
 
@@ -22,11 +22,13 @@ const selectedSessionId = ref('');
 const getSessionConfig = (session) => session?.config || session || {};
 const getProtocol = (session) => String(getSessionConfig(session).protocol || session?.protocol || 'ssh').toLowerCase();
 const getProtocolIcon = (protocol) => {
+  if (protocol === 'toolbox') return Wrench;
   if (protocol === 'telnet') return Server;
   if (protocol === 'serial') return Usb;
   return Code2;
 };
 const getProtocolLabel = (protocol) => {
+  if (protocol === 'toolbox') return '工具箱';
   if (protocol === 'telnet') return 'Telnet';
   if (protocol === 'serial') return 'Serial';
   if (protocol === 'local') return 'Local';
@@ -80,7 +82,7 @@ const createSessionView = (session) => {
     id: session.id,
     session,
     name: displayName,
-    identity: identity || '—',
+    identity: protocol === 'toolbox' ? '' : identity || '—',
     group,
     protocol,
     protocolLabel,
@@ -279,13 +281,13 @@ watch(selectableSessionIds, () => {
                     <component :is="item.sessionViews[0].icon" :size="15" />
                   </span>
                 </TooltipHint>
-                <TooltipHint :text="item.sessionViews[0].connected ? '在线' : '离线'">
+                <TooltipHint v-if="item.sessionViews[0].protocol !== 'toolbox'" :text="item.sessionViews[0].connected ? '在线' : '离线'">
                   <span class="session-status" :class="{ online: item.sessionViews[0].connected }" />
                 </TooltipHint>
                 <TooltipHint :text="item.sessionViews[0].name">
                   <span class="session-name">{{ item.sessionViews[0].name }}</span>
                 </TooltipHint>
-                <TooltipHint :text="item.sessionViews[0].identity">
+                <TooltipHint v-if="item.sessionViews[0].identity" :text="item.sessionViews[0].identity">
                   <span class="session-identity">{{ item.sessionViews[0].identity }}</span>
                 </TooltipHint>
                 <span v-if="item.sessionViews[0].group" class="session-meta">

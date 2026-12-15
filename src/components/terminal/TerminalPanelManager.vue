@@ -12,6 +12,7 @@ import TunnelQuickActions from '@/components/tunnel/TunnelQuickActions.vue';
 import Terminal from './Terminal.vue';
 import TerminalTabBar from './TerminalTabBar.vue';
 const RedisPanel = defineAsyncComponent(() => import('@/components/redis/RedisPanel.vue'));
+const ToolboxPanel = defineAsyncComponent(() => import('@/components/toolbox/ToolboxPanel.vue'));
 
 const props = defineProps({
   panels: { type: Array, required: true },
@@ -47,7 +48,7 @@ const scrollIndex = ref(0);
 const isTransitioning = ref(false);
 
 const focusPanelTerminal = (panelId) => {
-  if (!panelId || activePanel.value?.kind === 'redis') return;
+  if (!panelId || ['redis', 'toolbox'].includes(activePanel.value?.kind)) return;
   nextTick(() => {
     requestAnimationFrame(() => {
       if (props.activePanelId !== panelId) return;
@@ -101,7 +102,7 @@ const isWithinRoot = (target) => rootRef.value?.contains(target);
 const handleKeyDown = (event) => {
   if (event.isComposing) return;
   if (!isWithinRoot(event.target)) return;
-  if (activePanel.value?.kind === 'redis' && event.target.matches?.('input, textarea, [contenteditable]')) return;
+  if (['redis', 'toolbox'].includes(activePanel.value?.kind) && event.target.matches?.('input, textarea, [contenteditable]')) return;
 
   if (event.ctrlKey && !event.shiftKey && !event.altKey) {
     if (event.key === 'ArrowLeft') {
@@ -127,6 +128,7 @@ const handleKeyDown = (event) => {
 
 const handleWheel = (event) => {
   if (!isWithinRoot(event.target)) return;
+  if (event.target.closest?.('[data-toolbox] :is(input, textarea, [contenteditable], .ace_editor)')) return;
   if (event.shiftKey && (Math.abs(event.deltaX) > 5 || Math.abs(event.deltaY) > 5)) {
     event.preventDefault();
     if (event.deltaX > 0 || event.deltaY > 0) scrollNext();
@@ -174,7 +176,7 @@ onUnmounted(() => {
 });
 
 const panelLayouts = computed(() => props.panels.map((panel) => {
-  if (panel.kind === 'redis') return { panel };
+  if (panel.kind === 'redis' || panel.kind === 'toolbox') return { panel };
   const tree = props.splitTrees[panel.id] || props.resolveTree(panel.id);
   const layout = computeSplitLayout(tree);
   return {
@@ -200,8 +202,9 @@ const panelStripStyle = computed(() => isClassicTabs.value
       @duplicate="emit('duplicate-panel', $event)" @reconnect="emit('reconnect-panel', $event)" />
     <TunnelQuickActions v-if="hasPanels && activeSavedSessionId && !isClassicTabs"
       :session-id="activeSavedSessionId" />
-    <TooltipHint v-if="hasPanels && activePanelId && !isClassicTabs" text="关闭当前会话（Ctrl+Shift+W）" side="bottom">
-      <button type="button" class="terminal-session-close" aria-label="关闭当前会话"
+    <TooltipHint v-if="hasPanels && activePanelId && !isClassicTabs"
+      :text="activePanel?.kind === 'toolbox' ? '关闭工具箱' : '关闭当前会话（Ctrl+Shift+W）'" side="bottom">
+      <button type="button" class="terminal-session-close" :aria-label="activePanel?.kind === 'toolbox' ? '关闭工具箱' : '关闭当前会话'"
         @mousedown.stop @click.stop="closeActivePanel">
         <X :size="15" stroke-width="1.9" />
       </button>
@@ -214,6 +217,8 @@ const panelStripStyle = computed(() => isClassicTabs.value
         <div v-for="entry in panelLayouts" :key="entry.panel.id" class="scroll-pane" :data-panel-id="entry.panel.id"
           :class="{ 'is-active': entry.panel.id === activePanelId }">
           <RedisPanel v-if="entry.panel.kind === 'redis'" :session="entry.panel" :active="entry.panel.id === activePanelId"
+            :inert="entry.panel.id !== activePanelId" />
+          <ToolboxPanel v-else-if="entry.panel.kind === 'toolbox'" :active="entry.panel.id === activePanelId"
             :inert="entry.panel.id !== activePanelId" />
           <template v-else>
           <div v-for="leaf in entry.leaves" :key="leaf.sessionId" class="split-leaf" :data-session-id="leaf.sessionId"

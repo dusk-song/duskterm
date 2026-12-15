@@ -30,6 +30,7 @@ const menuHandlers = {
   'view_tool_ai': () => window.dispatchEvent(new CustomEvent('app:toggle-tool-ai')),
   'view_tool_sftp': () => window.dispatchEvent(new CustomEvent('app:toggle-tool-sftp')),
   'view_tool_knowledge': () => window.dispatchEvent(new CustomEvent('app:toggle-tool-knowledge')),
+  'view_tool_toolbox': () => window.dispatchEvent(new CustomEvent('app:open-toolbox')),
   'view_transfer_list': () => window.dispatchEvent(new CustomEvent('app:toggle-transfer-panel')),
   'view_refresh': () => window.dispatchEvent(new CustomEvent('app:refresh-current-view')),
   'view_fullscreen': () => toggleFullscreen().catch(() => { }),

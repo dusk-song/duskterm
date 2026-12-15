@@ -2,6 +2,8 @@ import { computed } from 'vue';
 import { useRedisStore } from '@/stores/redis';
 import { useWorkspaceStore } from '@/stores/workspace';
 
+export const TOOLBOX_PANEL_ID = 'toolbox';
+
 export function useTerminalPanels(sshStore) {
   const workspace = useWorkspaceStore();
   const redisStore = useRedisStore();
@@ -12,11 +14,19 @@ export function useTerminalPanels(sshStore) {
 
   const visibleSessions = computed(() => {
     const terminals = new Map(sshStore.sessions.map(session => [session.id, session]));
-    return workspace.panels.map(panel => panel.kind === 'redis'
-      ? redisStore.sessions[panel.id]
-      : terminals.get(panel.id)
-    ).filter(Boolean);
+    return workspace.panels.map((panel) => {
+      if (panel.kind === 'toolbox') return { ...panel, name: '工具箱', protocol: 'toolbox' };
+      if (panel.kind === 'redis') return redisStore.sessions[panel.id];
+      return terminals.get(panel.id);
+    }).filter(Boolean);
   });
+
+  const openToolbox = () => {
+    if (workspace.panels.some(panel => panel.id === TOOLBOX_PANEL_ID)) activeKey.value = TOOLBOX_PANEL_ID;
+    else workspace.add(TOOLBOX_PANEL_ID, 'toolbox');
+  };
+
+  const closeToolbox = () => workspace.remove(TOOLBOX_PANEL_ID);
 
   const setActivePanel = (panelId) => {
     if (!panelId) return;
@@ -32,6 +42,8 @@ export function useTerminalPanels(sshStore) {
     activeKey,
     visibleSessions,
     setActivePanel,
-    movePanel
+    movePanel,
+    openToolbox,
+    closeToolbox
   };
 }

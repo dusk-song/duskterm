@@ -1,5 +1,7 @@
 <script setup>
 import { computed } from 'vue';
+import { Wrench } from '@lucide/vue';
+import { TooltipHint } from '@/components/ui/tooltip';
 import { useSshStore } from '@/stores/ssh';
 import { useTerminalPanels } from '@/composables/useTerminalPanels';
 import {
@@ -37,8 +39,11 @@ const stateClass = (session) => ({
   <div class="session-dock-wrap">
     <DuskDock interactive class="session-current">
       <span class="session-center session-drag-region">
-        <span class="session-state" :class="active ? stateClass(active) : null" />
-        <span class="session-identity" :title="sessionDisplayName">{{ sessionDisplayName }}</span>
+        <Wrench v-if="active?.kind === 'toolbox'" :size="13" aria-hidden="true" />
+        <span v-else class="session-state" :class="active ? stateClass(active) : null" />
+        <TooltipHint :text="sessionDisplayName" side="bottom">
+          <span class="session-identity">{{ sessionDisplayName }}</span>
+        </TooltipHint>
       </span>
     </DuskDock>
   </div>

@@ -44,6 +44,8 @@ const menus = [
     { key: 'view_tool_ai', label: '智能助手', bindingKey: 'aiPanel' },
     { key: 'view_tool_knowledge', label: '命令知识库', bindingKey: 'commandKnowledge' },
     { key: 'view_transfer_list', label: '传输列表', bindingKey: 'transferList' },
+    { type: 'divider' },
+    { key: 'view_tool_toolbox', label: '工具箱' },
   ] },
   { key: 'connection', label: '连接', items: [
     { key: 'conn_reconnect', label: '重连当前会话', shortcut: 'Ctrl+R' },

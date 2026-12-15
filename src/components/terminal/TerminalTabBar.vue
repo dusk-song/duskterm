@@ -1,5 +1,5 @@
 <script setup>
-import { X } from '@lucide/vue';
+import { Wrench, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, ref, watch } from 'vue';
 import ContextMenu from '@/components/ui/context-menu/ContextMenu.vue';
 import ContextMenuContent from '@/components/ui/context-menu/ContextMenuContent.vue';
@@ -34,6 +34,9 @@ const getDisplayName = (panel) => displayNames.value.get(panel.id)
   || panel.name
   || panel.config?.name
   || '未命名会话';
+
+const getTabHint = (panel) => panel.kind === 'toolbox' ? getDisplayName(panel) :
+  `${getDisplayName(panel)} · ${{ connected: '已连接', connecting: '连接中', error: '连接失败', disconnected: '已断开' }[panel.status] || panel.status}`;
 
 const getClipboardValues = (panel) => {
   const config = panel?.config || {};
@@ -189,13 +192,14 @@ onBeforeUnmount(() => {
               'drop-after': dropTarget?.id === panel.id && dropTarget.placement === 'after'
             }" @pointerdown="startDrag($event, panel)" @lostpointercapture="cancelDrag"
             @dragstart.prevent @contextmenu="cancelDrag">
-            <TooltipHint :text="`${getDisplayName(panel)} · ${{ connected: '已连接', connecting: '连接中', error: '连接失败', disconnected: '已断开' }[panel.status] || panel.status}`"
+            <TooltipHint :text="getTabHint(panel)"
               :disabled="!!draggingId" side="bottom">
               <button :ref="(element) => setTabButtonRef(panel.id, element)" type="button"
                 class="terminal-tab-main" role="tab" :aria-selected="panel.id === activePanelId"
                 :tabindex="panel.id === activePanelId ? 0 : -1" @click="activatePanel(panel.id)"
                 @keydown="handleTabKeydown($event, panel.id)">
-                <span class="terminal-tab-status" :class="panel.status" aria-hidden="true" />
+                <Wrench v-if="panel.kind === 'toolbox'" :size="13" aria-hidden="true" />
+                <span v-else class="terminal-tab-status" :class="panel.status" aria-hidden="true" />
                 <span class="terminal-tab-label">{{ getDisplayName(panel) }}</span>
               </button>
             </TooltipHint>
@@ -207,7 +211,10 @@ onBeforeUnmount(() => {
             </TooltipHint>
           </div>
         </ContextMenuTrigger>
-        <ContextMenuContent>
+        <ContextMenuContent v-if="panel.kind === 'toolbox'">
+          <ContextMenuItem variant="destructive" @select="closePanel(panel.id)">关闭工具箱</ContextMenuItem>
+        </ContextMenuContent>
+        <ContextMenuContent v-else>
           <ContextMenuItem :disabled="!panel.config" @select="emit('duplicate', panel.id)">
             复制会话
           </ContextMenuItem>
@@ -231,7 +238,8 @@ onBeforeUnmount(() => {
     </div>
     <Teleport to="body">
       <div v-if="ghost" ref="ghostRef" class="terminal-tab-ghost" :style="{ width: `${ghost.width}px` }" aria-hidden="true">
-        <span class="terminal-tab-status" :class="ghost.panel.status" />
+        <Wrench v-if="ghost.panel.kind === 'toolbox'" :size="13" />
+        <span v-else class="terminal-tab-status" :class="ghost.panel.status" />
         <span class="terminal-tab-label">{{ getDisplayName(ghost.panel) }}</span>
         <X :size="13" class="terminal-tab-ghost-close" />
       </div>

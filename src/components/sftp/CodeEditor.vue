@@ -116,10 +116,11 @@ function langToAceMode(lang) {
 const props = defineProps({
   modelValue: String,
   language: { type: String, default: 'plaintext' },
-  readonly: { type: Boolean, default: false }
+  readonly: { type: Boolean, default: false },
+  live: Boolean
 });
 
-const emit = defineEmits(['ready', 'dirty-change', 'cursor-change', 'save']);
+const emit = defineEmits(['ready', 'dirty-change', 'cursor-change', 'save', 'update:modelValue']);
 const { isDark } = useTheme();
 const aceTheme = () => isDark.value ? 'ace/theme/tomorrow_night_bright' : 'ace/theme/github';
 const editorContainer = ref(null);
@@ -196,9 +197,6 @@ function applyPerformanceOptions() {
     displayIndentGuides: true,
     showFoldWidgets: true,
     animatedScroll: false,
-    enableBasicAutocompletion: false,
-    enableLiveAutocompletion: false,
-    enableSnippets: false,
     showPrintMargin: false,
     scrollPastEnd: 0,
     fadeFoldWidgets: false,
@@ -551,6 +549,10 @@ onMounted(async () => {
 
   editorInstance.on('change', () => {
     if (_suppressChange) return;
+    if (props.live) {
+      _externalValue = editorInstance.getValue();
+      emit('update:modelValue', _externalValue);
+    }
     const undoManager = editorInstance?.getSession().getUndoManager();
     setDirty(!(undoManager?.isClean?.() ?? false));
     if (findVisible.value && findQuery.value) {

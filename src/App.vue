@@ -41,7 +41,7 @@ const TunnelModal = defineAsyncComponent(() => import('./components/tunnel/Tunne
 import { usePanelLayout } from './composables/usePanelLayout';
 import { useTerminalTransferCoordinator } from './composables/useTerminalTransferCoordinator';
 import { useTerminalConnection } from './composables/useTerminalConnection';
-import { useTerminalPanels } from './composables/useTerminalPanels';
+import { TOOLBOX_PANEL_ID, useTerminalPanels } from './composables/useTerminalPanels';
 import { useTheme } from './composables/useTheme';
 import { useWindowInteraction } from './composables/useWindowInteraction';
 import { createSessionBooleanState, resolveFocusedSessionId } from './utils/sftpPanelState';
@@ -99,11 +99,11 @@ onApp('app:open-session-list', () => {
   sshStore.loadSavedSessions();
 });
 onApp('app:disconnect-current', () => {
-  if (activeKey.value) void closeWorkspacePanel(activeKey.value);
+  if (activeKey.value && activeKey.value !== TOOLBOX_PANEL_ID) void closeWorkspacePanel(activeKey.value);
 });
 onApp('app:disconnect-all', () => {
   window.dispatchEvent(new CustomEvent('app:sync-input-stop'));
-  void closeWorkspacePanels();
+  void closeWorkspacePanels({ includeToolbox: false });
 });
 onApp('app:open-settings', () => { isSettingsVisible.value = true; });
 onApp('menu:file_prefs', () => { isSettingsVisible.value = true; });
@@ -170,6 +170,7 @@ onApp('app:edit-active-session', () => {
   openActiveSessionEditor();
 });
 onApp('app:terminal-find', () => {
+  if (activeKey.value === TOOLBOX_PANEL_ID) return;
   const sessionId = focusedTerminalRuntimeId.value;
   if (!sessionId) {
     toast.info('当前没有可用的终端会话');
@@ -721,6 +722,7 @@ async function saveAllSessionsFromMenu() {
 }
 
 async function reconnectCurrentSessionFromMenu() {
+  if (activeKey.value === TOOLBOX_PANEL_ID) return;
   if (!activeKey.value) {
     toast.info('当前没有激活会话');
     return;
@@ -796,7 +798,11 @@ const scheduleInitialSessionLoad = () => {
   }
 };
 
-const { activeKey, visibleSessions, setActivePanel, movePanel } = useTerminalPanels(sshStore);
+const { activeKey, visibleSessions, setActivePanel, movePanel, openToolbox, closeToolbox } = useTerminalPanels(sshStore);
+onApp('app:open-toolbox', () => {
+  aiMaximized.value = false;
+  openToolbox();
+});
 const dailyWelcomeMessage = ref(getDailyWelcomeMessage());
 let dailyWelcomeTimer = null;
 const refreshDailyWelcome = () => {
@@ -880,6 +886,10 @@ const {
 });
 
 async function closeWorkspacePanel(id) {
+  if (id === TOOLBOX_PANEL_ID) {
+    closeToolbox();
+    return true;
+  }
   if (!redisStore.sessions[id]) {
     removePanelRoot(id);
     return true;
@@ -892,8 +902,9 @@ async function closeWorkspacePanel(id) {
   }
 }
 
-async function closeWorkspacePanels() {
+async function closeWorkspacePanels({ includeToolbox = true } = {}) {
   for (const { id } of [...visibleSessions.value]) {
+    if (!includeToolbox && id === TOOLBOX_PANEL_ID) continue;
     if (!await closeWorkspacePanel(id)) break;
   }
 }
@@ -991,7 +1002,9 @@ const closeAllSessionsFromOverview = async () => {
   try {
     await confirm({
       title: '关闭所有会话',
-      content: `将关闭当前 ${sessionCount} 个会话及其分屏，所有连接会立即断开。`,
+      content: visibleSessions.value.some(session => session.kind === 'toolbox')
+        ? '将关闭当前打开的会话及工具箱。所有连接会断开，工具箱中的内容会清空。'
+        : `将关闭当前 ${sessionCount} 个会话及其分屏，所有连接会立即断开。`,
       okText: '关闭全部',
       cancelText: '取消',
       danger: true,
@@ -1119,6 +1132,7 @@ const keybindingActions = {
   overview: () => { isOverviewVisible.value = !isOverviewVisible.value; },
   copySession: () => duplicateSessionPanel(),
   toggleFind: () => {
+    if (activeKey.value === TOOLBOX_PANEL_ID) return false;
     window.dispatchEvent(new CustomEvent('app:terminal-find'));
   },
 };
@@ -1177,6 +1191,7 @@ const handleGlobalKeydown = (e) => {
   if (normalized) {
     const actionKey = comboActionMap.value.get(normalized);
     if (actionKey && keybindingActions[actionKey]) {
+      if (activeKey.value === TOOLBOX_PANEL_ID && ['splitHorizontal', 'splitVertical', 'closeSplitTerminal', 'copySession'].includes(actionKey)) return;
       // 关闭后活动会话会立即切换，按键连发不能继续关闭下一个会话或分屏。
       if (e.repeat && (actionKey === 'closeSession' || actionKey === 'closeSplitTerminal')) {
         e.preventDefault();
