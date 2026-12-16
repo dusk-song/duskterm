@@ -23,9 +23,9 @@ const menuHandlers = {
 
   // View
   'view_toggle_sftp': () => window.dispatchEvent(new CustomEvent('app:toggle-tool-sftp')),
-  'view_zoom_in': () => window.dispatchEvent(new CustomEvent('term:zoom-in')),
-  'view_zoom_out': () => window.dispatchEvent(new CustomEvent('term:zoom-out')),
-  'view_zoom_reset': () => window.dispatchEvent(new CustomEvent('term:zoom-reset')),
+  'view_zoom_in': () => window.dispatchEvent(new CustomEvent('app:terminal-zoom', { detail: 'in' })),
+  'view_zoom_out': () => window.dispatchEvent(new CustomEvent('app:terminal-zoom', { detail: 'out' })),
+  'view_zoom_reset': () => window.dispatchEvent(new CustomEvent('app:terminal-zoom', { detail: 'reset' })),
   'view_tool_sessions': () => window.dispatchEvent(new CustomEvent('app:toggle-tool-sessions')),
   'view_tool_ai': () => window.dispatchEvent(new CustomEvent('app:toggle-tool-ai')),
   'view_tool_sftp': () => window.dispatchEvent(new CustomEvent('app:toggle-tool-sftp')),

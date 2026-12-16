@@ -1006,7 +1006,7 @@ const groupOptions = computed(() => {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent :side-offset="4">
-                      <SelectItem value="default">跟随主题</SelectItem>
+                      <SelectItem value="default">默认等宽字体</SelectItem>
                       <SelectItem value="Consolas">Consolas</SelectItem>
                       <SelectItem value="'Courier New'">Courier New</SelectItem>
                       <SelectItem value="'Fira Code'">Fira Code</SelectItem>

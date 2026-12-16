@@ -139,6 +139,16 @@ const onTransitionEnd = (event) => {
   isTransitioning.value = false;
 };
 
+let displayScaleQuery;
+const watchDisplayScale = () => {
+  displayScaleQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+  displayScaleQuery.addEventListener('change', handleDisplayScaleChange, { once: true });
+};
+const handleDisplayScaleChange = () => {
+  watchDisplayScale();
+  window.dispatchEvent(new CustomEvent('terminal-layout-resize', { detail: { force: true } }));
+};
+
 const handleTerminalSettingsChanged = (event) => {
   const settings = event?.detail?.settings || loadTerminalThemeSettings();
   terminalSettings.value = {
@@ -160,6 +170,7 @@ watch(isClassicTabs, () => {
 
 onMounted(() => {
   syncIndexFromActive();
+  watchDisplayScale();
   window.addEventListener('terminal-scroll-to', handleScrollTo);
   window.addEventListener('keydown', handleKeyDown);
   window.addEventListener('wheel', handleWheel, { passive: false });
@@ -167,6 +178,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  displayScaleQuery?.removeEventListener('change', handleDisplayScaleChange);
   window.removeEventListener('terminal-scroll-to', handleScrollTo);
   window.removeEventListener('keydown', handleKeyDown);
   window.removeEventListener('wheel', handleWheel);
@@ -220,7 +232,8 @@ const panelStripStyle = computed(() => isClassicTabs.value
             :class="{ 'split-focused': entry.leaves.length > 1 && focusedLeaf[entry.panel.id] === leaf.sessionId }"
             :style="leafStyle(leaf)"
             @mousedown="onSetFocused(entry.panel.id, leaf.sessionId)">
-            <Terminal :session-id="leaf.sessionId" :active="entry.panel.id === activePanelId" />
+            <Terminal :session-id="leaf.sessionId" :active="entry.panel.id === activePanelId"
+              :focused="entry.panel.id === activePanelId && leaf.sessionId === (focusedLeaf[entry.panel.id] || entry.panel.id)" />
           </div>
           <div v-for="(divider, index) in entry.dividers" :key="index" class="split-divider"
             :class="divider.direction === 'vertical' ? 'divider-vertical' : 'divider-horizontal'"

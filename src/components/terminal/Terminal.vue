@@ -61,6 +61,10 @@ const props = defineProps({
   active: {
     type: Boolean,
     default: true
+  },
+  focused: {
+    type: Boolean,
+    default: true
   }
 });
 
@@ -820,15 +824,23 @@ const SEARCH_SELECTION_MAX_LENGTH = 512;
 const terminalThemeSettings = ref(loadTerminalThemeSettings());
 const TERMINAL_MONO_FONTS = '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono"';
 const TERMINAL_CJK_FONTS = '"Sarasa Mono SC", "Microsoft YaHei Mono", "Microsoft YaHei"';
+const DEFAULT_TERMINAL_FONT = `"Maple Mono", ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, monospace`;
+const ZOOM_STEP = 2;
+const ZOOM_INTERVAL_MS = 80;
+const WHEEL_ZOOM_THRESHOLD_PX = 40;
+let baseFontSize = 14;
+let pendingFontSize = null;
+let zoomTimer = null;
+let lastZoomAt = -Infinity;
+let wheelZoomPixels = 0;
+let lastWheelZoomAt = -Infinity;
+let selectingWithMouse = false;
 
 const focusTerminalSurface = () => {
-  if (!term) return;
+  if (!term || !props.focused) return;
   searchFocusToken++;
   requestAnimationFrame(() => {
-    term?.focus();
-    requestAnimationFrame(() => {
-      term?.focus();
-    });
+    if (props.focused) term?.focus();
   });
 };
 
@@ -857,6 +869,7 @@ const isGestureCooldown = () => {
 };
 
 const handleTerminalWheel = (e) => {
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) return;
   const absX = Math.abs(e.deltaX);
 
   // Horizontal trackpad gestures switch sessions. Vertical wheel input remains terminal scroll only.
@@ -888,48 +901,20 @@ const safeUnlisten = (unlisten) => {
   }
 };
 
+async function listenTerminalEvent(event, handler) {
+  if (terminalDisposed) return null;
+  const unlisten = await listenEvent(event, handler);
+  if (!terminalDisposed) return unlisten;
+  safeUnlisten(unlisten);
+  return null;
+}
+
 const buildTerminalFontFamily = (configuredFontFamily) => {
   const value = resolveTerminalFontChoice(configuredFontFamily);
-  if (value === 'default') {
-    if (isDark.value) return `"Maple Mono", ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, monospace`;
-    return getComputedStyle(document.documentElement).getPropertyValue('--font-mono-system').trim() || 'monospace';
-  }
+  if (value === 'default') return DEFAULT_TERMINAL_FONT;
   const isFormatted = value.includes(',') || value.startsWith('"') || value.startsWith("'");
   const primary = !isFormatted && /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
   return `${primary}, ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, "Maple Mono", monospace`;
-};
-
-const refreshTerminalSurface = (fit = true, repaint = false) => {
-  if (!term) return;
-  const run = () => {
-    if (!term) return;
-    if (fit && fitAddon && terminalContainer.value?.clientWidth > 2 && terminalContainer.value?.clientHeight > 2) {
-      try {
-        doFit({ force: true });
-      } catch (error) {
-        console.error('Terminal font/layout refresh failed:', error);
-      }
-    }
-    if (repaint && term.rows > 0) {
-      term.refresh(0, term.rows - 1);
-    }
-
-  };
-
-  requestAnimationFrame(run);
-  setTimeout(run, 80);
-  document.fonts?.ready?.then(run).catch(() => {});
-};
-
-const applyTerminalTextRendering = (config = {}) => {
-  if (!term) return;
-  const fontFamily = buildTerminalFontFamily(config.font_family);
-  const wrapperStyle = terminalWrapperRef.value?.style;
-  const fontChanged = term.options.fontFamily !== fontFamily;
-  if (!fontChanged && wrapperStyle?.getPropertyValue('--terminal-font-family') === fontFamily) return;
-  if (fontChanged) term.options.fontFamily = fontFamily;
-  wrapperStyle?.setProperty('--terminal-font-family', fontFamily);
-  refreshTerminalSurface(true, true);
 };
 
 const resolveCssColor = (value, fallback) => {
@@ -989,10 +974,7 @@ const handleTerminalThemeChanged = (event) => {
 
 const handleGlobalBackgroundAvailabilityChanged = () => requestAnimationFrame(applyTerminalTheme);
 
-watch(isDark, () => {
-  applyTerminalTheme();
-  applyTerminalTextRendering(currentSession.value?.config);
-});
+watch(isDark, applyTerminalTheme);
 
 const recordCommandHistory = (command, source = 'terminal') => {
   const session = currentSession.value;
@@ -1420,22 +1402,86 @@ const handleQuickHintItemClick = (index) => {
   applyQuickHintSelection();
 };
 
+function scheduleTerminalZoom() {
+  if (pendingFontSize === null || selectingWithMouse || zoomTimer !== null) return;
+  const delay = ZOOM_INTERVAL_MS - (performance.now() - lastZoomAt);
+  if (delay > 0) {
+    zoomTimer = setTimeout(() => {
+      zoomTimer = null;
+      scheduleTerminalZoom();
+    }, delay);
+    return;
+  }
+  const fontSize = pendingFontSize;
+  pendingFontSize = null;
+  if (!props.active || !term || term.options.fontSize === fontSize) return;
+  term.options.fontSize = fontSize;
+  if (!webglLoading && !layoutFitRafId && !(isLayoutDragging && deferLayoutFit)) {
+    doFit({ force: true });
+  } else {
+    scheduleLayoutFit(true);
+  }
+  lastZoomAt = performance.now();
+}
+
+function zoomTerminal(action) {
+  if (!props.active || !term) return;
+  const current = pendingFontSize ?? term.options.fontSize;
+  const next = current + (action === 'in' ? ZOOM_STEP : -ZOOM_STEP);
+  pendingFontSize = action === 'reset' ? baseFontSize
+    : Math.max(Math.min(10, baseFontSize), Math.min(Math.max(32, baseFontSize), next));
+  scheduleTerminalZoom();
+}
+
+function handleMenuZoom(event) {
+  if (event.detail?.sessionId !== props.sessionId) return;
+  if (['in', 'out', 'reset'].includes(event.detail.action)) zoomTerminal(event.detail.action);
+}
+
+function handleZoomWheel(event) {
+  if (!props.active || !event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+  const mode = event.deltaMode;
+  const delta = event.deltaY;
+  if (!delta || Math.abs(delta) < Math.abs(event.deltaX)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  resetGestureX();
+  if (mode === 0) {
+    const now = performance.now();
+    if (now - lastWheelZoomAt > 160 || Math.sign(delta) !== Math.sign(wheelZoomPixels)) wheelZoomPixels = 0;
+    lastWheelZoomAt = now;
+    wheelZoomPixels += delta;
+    if (Math.abs(wheelZoomPixels) < WHEEL_ZOOM_THRESHOLD_PX) return;
+    wheelZoomPixels = 0;
+  }
+  zoomTerminal(delta < 0 ? 'in' : 'out');
+}
+
+function stopTerminalSelectionGesture() {
+  selectingWithMouse = false;
+  window.removeEventListener('mouseup', stopTerminalSelectionGesture, true);
+  window.removeEventListener('blur', stopTerminalSelectionGesture);
+  if (pendingFontSize !== null) queueMicrotask(scheduleTerminalZoom);
+}
+
+function startTerminalSelectionGesture(event) {
+  searchFocusToken++;
+  if (event.button !== 0 || selectingWithMouse) return;
+  selectingWithMouse = true;
+  window.addEventListener('mouseup', stopTerminalSelectionGesture, true);
+  window.addEventListener('blur', stopTerminalSelectionGesture);
+}
+
+function cancelTerminalZoom() {
+  clearTimeout(zoomTimer);
+  zoomTimer = null;
+  pendingFontSize = null;
+  wheelZoomPixels = 0;
+  lastWheelZoomAt = -Infinity;
+  stopTerminalSelectionGesture();
+}
+
 // --- Menu Handlers ---
-function handleZoomIn() {
-  if (!term) return;
-  term.options.fontSize = (term.options.fontSize || 14) + 2;
-  doFit({ force: true });
-}
-function handleZoomOut() {
-  if (!term) return;
-  term.options.fontSize = Math.max(10, (term.options.fontSize || 14) - 2);
-  doFit({ force: true });
-}
-function handleZoomReset() {
-  if (!term) return;
-  term.options.fontSize = 14;
-  doFit({ force: true });
-}
 async function copyTerminalText(text) {
   const selection = String(text || '');
   if (selection) {
@@ -1739,9 +1785,8 @@ async function setTerminalRenderer(active) {
     addon = new WebglAddon();
     addon.onContextLoss(() => {
       webglUnavailable = true;
-      addon.dispose();
-      if (webglAddon === addon) webglAddon = null;
-      term?.refresh(0, term.rows - 1);
+      if (webglAddon === addon) releaseWebglRenderer();
+      scheduleLayoutFit(true, true);
     });
     term.loadAddon(addon);
     webglAddon = addon;
@@ -1749,7 +1794,10 @@ async function setTerminalRenderer(active) {
     webglUnavailable = true;
     try { addon?.dispose(); } catch { /* Keep the default renderer. */ }
     console.debug('Terminal uses DOM rendering:', error);
-  } finally { webglLoading = false; }
+  } finally {
+    webglLoading = false;
+    scheduleLayoutFit(true, true);
+  }
 }
 
 let outputWriter = null;
@@ -1946,6 +1994,19 @@ function handleTerminalCustomKeyEvent(event) {
     return false;
   }
 
+  if (props.active && event.ctrlKey && !event.altKey && !event.metaKey) {
+    const key = event.key;
+    const action = key === '+' || (!event.shiftKey && key === '=') ? 'in'
+      : !event.shiftKey && key === '-' ? 'out'
+      : !event.shiftKey && key === '0' ? 'reset' : null;
+    if (action) {
+      event.preventDefault();
+      event.stopPropagation();
+      zoomTerminal(action);
+      return false;
+    }
+  }
+
   const key = String(event.key || '').toLowerCase();
   if (event.ctrlKey && event.shiftKey && key === 'c') {
     event.preventDefault();
@@ -1982,12 +2043,11 @@ function handleKeydown(e) {
   }
 }
 
-function sendResizeIfNeeded(cols, rows, options = {}) {
+function sendResizeIfNeeded(cols, rows) {
   if (cols < 2 || rows < 2) return;
-  const force = options.force === true;
   const session = sshStore.sessions.find(s => s.id === props.sessionId);
   if (session?.status !== 'connected') return;
-  if (!force && cols === lastSentCols && rows === lastSentRows) return;
+  if (cols === lastSentCols && rows === lastSentRows) return;
   lastSentCols = cols;
   lastSentRows = rows;
   const command = session.isSplitChild ? 'resize_ssh_shell_channel' : 'resize_ssh';
@@ -1999,7 +2059,8 @@ function sendResizeIfNeeded(cols, rows, options = {}) {
 
 let resizeTimeout = null;
 let layoutFitRafId = null;
-let needsFitOnActivation = false;
+let forceLayoutFit = false;
+let waitForLayoutPaint = false;
 function doFit(options = {}) {
   if (fitAddon && term?.element) {
     if (terminalContainer.value && terminalContainer.value.clientHeight > 2 && terminalContainer.value.clientWidth > 2) {
@@ -2041,7 +2102,12 @@ function doFit(options = {}) {
         lastProposedCols = dims.cols;
         lastProposedRows = dims.rows;
 
-        fitAddon.fit();
+        if (dims.cols !== term.cols || dims.rows !== term.rows) {
+          // Old selection coordinates no longer identify the same text after reflow.
+          if (dims.cols !== term.cols && dims.rows === term.rows && term.hasSelection()) term.clearSelection();
+          fitAddon.fit();
+        }
+        if (options.sync !== false) sendResizeIfNeeded(term.cols, term.rows);
 
 
         scheduleQuickHintPositionUpdate();
@@ -2080,10 +2146,7 @@ function scheduleDragFit() {
 }
 
 function handleResize() {
-  if (!props.active) {
-    needsFitOnActivation = true;
-    return;
-  }
+  if (!props.active || webglLoading) return;
   if (resizeTimeout) clearTimeout(resizeTimeout);
   if (isLayoutDragging) {
     if (deferLayoutFit) {
@@ -2094,19 +2157,15 @@ function handleResize() {
   }
   resizeTimeout = setTimeout(() => {
     resizeTimeout = null;
-    doFit();
+    scheduleLayoutFit();
   }, 80);
 }
 
-function handleLayoutResize() {
-  if (isLayoutDragging && deferLayoutFit) {
-    needsFitOnActivation = true;
-    return;
-  }
-  if (!props.active) {
-    needsFitOnActivation = true;
-    return;
-  }
+function scheduleLayoutFit(force = false, waitForPaint = false) {
+  if (!props.active || terminalDisposed) return;
+  forceLayoutFit ||= force;
+  waitForLayoutPaint ||= waitForPaint;
+  if (webglLoading || (isLayoutDragging && deferLayoutFit)) return;
   if (resizeTimeout) {
     clearTimeout(resizeTimeout);
     resizeTimeout = null;
@@ -2114,12 +2173,21 @@ function handleLayoutResize() {
   if (layoutFitRafId) return;
   layoutFitRafId = requestAnimationFrame(() => {
     layoutFitRafId = null;
-    if (!props.active) {
-      needsFitOnActivation = true;
+    if (!props.active || webglLoading || (isLayoutDragging && deferLayoutFit)) return;
+    if (waitForLayoutPaint) {
+      waitForLayoutPaint = false;
+      scheduleLayoutFit();
       return;
     }
-    doFit();
+    const force = forceLayoutFit;
+    forceLayoutFit = false;
+    doFit({ force });
   });
+}
+
+function handleLayoutResize(event) {
+  const displayScaleChanged = event?.detail?.force === true;
+  scheduleLayoutFit(displayScaleChanged, displayScaleChanged);
 }
 
 function handleLayoutDragging(event) {
@@ -2152,27 +2220,21 @@ function handleLayoutDragging(event) {
       clearTimeout(dragFitTimerId);
       dragFitTimerId = null;
     }
+    if (forceLayoutFit) scheduleLayoutFit();
   }
 }
 
 watch(() => props.active, (active) => {
   void setTerminalRenderer(active);
-  if (active) { scheduleSearchRefresh(); searchAddon?.scheduleDecorations(); }
-  if (!active) {
-    if (resizeTimeout) {
-      clearTimeout(resizeTimeout);
-      resizeTimeout = null;
-    }
+  if (active) {
+    scheduleSearchRefresh();
+    searchAddon?.scheduleDecorations();
+    scheduleLayoutFit(true);
     return;
   }
-
-  if (!needsFitOnActivation) return;
-  needsFitOnActivation = false;
-  nextTick(() => {
-    requestAnimationFrame(() => {
-      doFit();
-    });
-  });
+  cancelTerminalZoom();
+  clearTimeout(resizeTimeout);
+  resizeTimeout = null;
 });
 
 // --- Context Menu ---
@@ -2259,6 +2321,9 @@ onMounted(async () => {
   const cached = terminalCache.get(cacheKey);
   const session = sshStore.sessions.find(s => s.id === props.sessionId);
   const config = session?.config || {};
+  const configuredFontSize = Number(config.font_size);
+  baseFontSize = Number.isFinite(configuredFontSize) && configuredFontSize > 0 ? configuredFontSize : 14;
+  const fontFamily = buildTerminalFontFamily(config.font_family);
 
   if (cached) {
     safeUnlisten(cached.unlistenTerminalTransferRequest);
@@ -2285,18 +2350,12 @@ onMounted(async () => {
       terminalContainer.value.innerHTML = '';
       if (term?.element) {
         terminalContainer.value.appendChild(term.element);
-        refreshTerminalSurface(true);
       } else {
         term.open(terminalContainer.value);
       }
-      setTimeout(() => {
-        if (terminalContainer.value && terminalContainer.value.clientHeight > 10) {
-          refreshTerminalSurface(true);
-        }
-      }, 50);
     }
 
-    applyTerminalTextRendering(config);
+    term.options.fontFamily = fontFamily;
     applyTerminalTheme();
     term?.attachCustomKeyEventHandler?.(handleTerminalCustomKeyEvent);
 
@@ -2305,7 +2364,12 @@ onMounted(async () => {
   const isCached = !!cached;
 
   if (!isCached) {
-    // 1. Get Session Config
+    // xterm measures cells when opening. Load the bundled face before measuring.
+    const font = '14px "Maple Mono"';
+    if (fontFamily === DEFAULT_TERMINAL_FONT && document.fonts && !document.fonts.check(font, 'W中文')) {
+      await document.fonts.load(font, 'W中文').catch(() => {});
+      if (terminalDisposed) return;
+    }
 
     // 2. Configure Decoder
     if (config.encoding && config.encoding !== 'UTF-8') {
@@ -2324,8 +2388,8 @@ onMounted(async () => {
       cursorStyle: 'bar',
       cursorWidth: 2,
       cursorInactiveStyle: 'outline',
-      fontSize: config.font_size || 14,
-      fontFamily: buildTerminalFontFamily(config.font_family),
+      fontSize: baseFontSize,
+      fontFamily,
       fontWeight: 'normal',
       fontWeightBold: 'bold',
       lineHeight: 1.0,
@@ -2400,18 +2464,11 @@ onMounted(async () => {
       }
     });
 
-      term.open(terminalContainer.value);
-      void setTerminalRenderer(props.active);
-      applyTerminalTextRendering(config);
-      focusTerminalSurface();
-      applyTerminalTheme();
-
-      refreshTerminalSurface(true);
-
-    // Wait a tick for layout to settle before fitting
-    setTimeout(() => {
-      doFit({ force: true });
-    }, 50);
+    term.open(terminalContainer.value);
+    // Size the empty grid before WebGL allocates a framebuffer for it.
+    if (props.active) doFit({ force: true, sync: false });
+    focusTerminalSurface();
+    applyTerminalTheme();
 
     // Handle user input
     processTerminalInput = (data, { pasteConfirmed = false } = {}) => {
@@ -2653,7 +2710,8 @@ onMounted(async () => {
         }
       }
     };
-    unlistenData = await listenEvent(`ssh-data-${props.sessionId}`, receiveData);
+    unlistenData = await listenTerminalEvent(`ssh-data-${props.sessionId}`, receiveData);
+    if (terminalDisposed) return;
     if ((isLocalSession.value || !config.protocol || config.protocol.toLowerCase() === 'ssh') && isTauriRuntime()) {
       const detach = await attachTerminalOutput({
         sessionId: props.sessionId, invoke: invokeCommand, listen: listenEvent,
@@ -2671,47 +2729,23 @@ onMounted(async () => {
     }
 
     // Debug listener
-    unlistenDebug = await listenEvent(`ssh-debug-${props.sessionId}`, (msg) => {
+    unlistenDebug = await listenTerminalEvent(`ssh-debug-${props.sessionId}`, (msg) => {
       console.log(`[SSH-DEBUG]`, msg);
     });
 
-    // Force a resize after the container settles
-    setTimeout(() => {
-      if (fitAddon) {
-        doFit({ force: true });
-        const dims = fitAddon.proposeDimensions();
-        if (dims && dims.rows && dims.rows > 1) {
-          sendResizeIfNeeded(dims.cols, dims.rows);
-        } else {
-          term.resize(80, 24);
-          sendResizeIfNeeded(80, 24);
-        }
-      }
-
-    }, 200);
-
-    unlistenConnected = await listenEvent(`ssh-connected-${props.sessionId}`, () => {
+    unlistenConnected = await listenTerminalEvent(`ssh-connected-${props.sessionId}`, () => {
       clearSerialAutoReconnect();
       serialAutoReconnectAttempt = 0;
       if (isSerialSession.value) serialStatus.value = createSerialStatus();
       sshStore.setSessionStatus(props.sessionId, 'connected');
-      refreshTerminalSurface(true);
+      lastSentCols = 0;
+      lastSentRows = 0;
+      if (props.active) scheduleLayoutFit(true);
+      else if (term) sendResizeIfNeeded(term.cols, term.rows);
       focusTerminalSurface();
-      setTimeout(() => {
-        if (!fitAddon || !terminalContainer.value) return;
-        try {
-          doFit({ force: true });
-          const dims = fitAddon.proposeDimensions();
-          if (dims && dims.rows > 1 && dims.cols > 1) {
-            sendResizeIfNeeded(dims.cols, dims.rows, { force: true });
-          }
-        } catch (error) {
-          console.error('Terminal connected resize failed:', error);
-        }
-      }, 0);
     });
 
-    unlistenClosed = await listenEvent(`ssh-closed-${props.sessionId}`, async (reason) => {
+    unlistenClosed = await listenTerminalEvent(`ssh-closed-${props.sessionId}`, async (reason) => {
       flushSerialPendingCr();
       stopSerialPeriodicSend();
       serialStatus.value = { ...serialStatus.value, rxRate: 0, txRate: 0, capturing: false, sendingFile: false };
@@ -2728,7 +2762,7 @@ onMounted(async () => {
     });
 
     // Listen for errors
-    unlistenError = await listenEvent(`ssh-error-${props.sessionId}`, (err) => {
+    unlistenError = await listenTerminalEvent(`ssh-error-${props.sessionId}`, (err) => {
       // A rejected input is not a transport close. Only ssh-closed may end an
       // established session; startup errors still update a connecting session.
       if (currentSession.value?.status === 'connected') {
@@ -2748,7 +2782,7 @@ onMounted(async () => {
       scheduleSerialAutoReconnect();
     });
 
-    unlistenSerialDataSent = await listenEvent(`serial-data-sent-${props.sessionId}`, (payload) => {
+    unlistenSerialDataSent = await listenTerminalEvent(`serial-data-sent-${props.sessionId}`, (payload) => {
       if (Array.isArray(payload)) {
         const bytes = new Uint8Array(payload);
         const decoded = serialSendLogDecoder.decode(bytes, { stream: true });
@@ -2760,20 +2794,18 @@ onMounted(async () => {
       }
     });
 
-    unlistenSerialStatus = await listenEvent(`serial-status-${props.sessionId}`, (payload) => {
+    unlistenSerialStatus = await listenTerminalEvent(`serial-status-${props.sessionId}`, (payload) => {
       if (!payload || typeof payload !== 'object') return;
       serialStatus.value = { ...serialStatus.value, ...payload };
       if (payload.sendingFile) stopSerialPeriodicSend();
     });
 
-    unlistenSerialOperationError = await listenEvent(`serial-operation-error-${props.sessionId}`, (error) => {
+    unlistenSerialOperationError = await listenTerminalEvent(`serial-operation-error-${props.sessionId}`, (error) => {
       toast.error(`串口后台操作失败：${error}`);
     });
 
     // Listen for Global Menu Global Events
-    window.addEventListener('term:zoom-in', handleZoomIn);
-    window.addEventListener('term:zoom-out', handleZoomOut);
-    window.addEventListener('term:zoom-reset', handleZoomReset);
+    if (terminalDisposed) return;
     window.addEventListener('term:copy', handleCopy);
     window.addEventListener('term:paste', handlePaste);
     window.addEventListener('term:select-all', handleSelectAll);
@@ -2829,6 +2861,7 @@ onMounted(async () => {
     return buildTerminalContext(snapshot.text, source, snapshot.capturedAt, snapshot.range);
   });
   window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('term:zoom', handleMenuZoom);
   quickCommandHandler = handleKnowledgeCommandEvent;
   window.addEventListener('command-knowledge-insert', quickCommandHandler);
   window.addEventListener('terminal-theme-changed', handleTerminalThemeChanged);
@@ -2845,9 +2878,11 @@ onMounted(async () => {
     resizeObserver.observe(terminalContainer.value);
   }
 
-  // Trackpad gesture detection on the terminal wrapper
-  terminalWrapperRef.value?.addEventListener('wheel', handleTerminalWheel, { passive: true });
-
+  // Use the final renderer to determine the initial size passed to the connection.
+  await setTerminalRenderer(props.active);
+  if (terminalDisposed) return;
+  if (props.active) scheduleLayoutFit(true);
+  else doFit({ force: true });
   const readyDimensions = fitAddon?.proposeDimensions?.();
   window.dispatchEvent(
     new CustomEvent('terminal-ready', {
@@ -2863,6 +2898,7 @@ onMounted(async () => {
 onUnmounted(() => {
   unregisterContextReader?.();
   terminalDisposed = true;
+  cancelTerminalZoom();
   pendingLargePaste.value = null;
   processTerminalInput = null;
   globalThis.__dusktermTerminalPerformance?.delete(props.sessionId);
@@ -2873,9 +2909,7 @@ onUnmounted(() => {
   clearSerialAutoReconnect();
   clearSerialPendingCr();
   // Clean up listeners
-  window.removeEventListener('term:zoom-in', handleZoomIn);
-  window.removeEventListener('term:zoom-out', handleZoomOut);
-  window.removeEventListener('term:zoom-reset', handleZoomReset);
+  window.removeEventListener('term:zoom', handleMenuZoom);
   window.removeEventListener('term:copy', handleCopy);
   window.removeEventListener('term:paste', handlePaste);
   window.removeEventListener('term:select-all', handleSelectAll);
@@ -2891,6 +2925,7 @@ onUnmounted(() => {
   }
 
   if (resizeObserver) resizeObserver.disconnect();
+  clearTimeout(resizeTimeout);
   layoutDragSources.clear();
   isLayoutDragging = false;
   deferLayoutFit = false;
@@ -2965,7 +3000,6 @@ onUnmounted(() => {
   closeQuickHint();
   resetGestureX();
 
-  terminalWrapperRef.value?.removeEventListener('wheel', handleTerminalWheel);
   if (term) {
     term.dispose();
     term = null;
@@ -2979,7 +3013,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="terminalWrapperRef" class="terminal-wrapper">
+  <div ref="terminalWrapperRef" class="terminal-wrapper" @wheel.passive="handleTerminalWheel">
     <div v-if="syncBadgeState.visible" class="terminal-sync-status" :class="{ broadcasting: syncBadgeState.broadcastEnabled }">
       <button type="button" class="sync-status-label" @click="openSyncSettings">
         {{ syncBadgeState.channelName }} · {{ syncBadgeState.broadcastEnabled ? '同步中' : '已暂停' }} · {{ syncBadgeState.connectedCount }} 个终端
@@ -2993,7 +3027,8 @@ onUnmounted(() => {
         </div>
       <ContextMenu @update:open="contextMenuOpen = $event">
         <ContextMenuTrigger class="terminal-container-wrap">
-          <div ref="terminalContainer" class="terminal-container" @mousedown="focusTerminalSurface"
+          <div ref="terminalContainer" class="terminal-container" @mousedown.capture="startTerminalSelectionGesture"
+            @wheel.capture="handleZoomWheel"
             @contextmenu.capture="handleTerminalContextMenu"></div>
         </ContextMenuTrigger>
         <ContextMenuContent>
@@ -3291,33 +3326,14 @@ onUnmounted(() => {
   box-sizing: border-box !important;
   padding: 6px 8px;
   overflow: hidden !important;
-  font-family: var(--terminal-font-family, var(--font-mono)) !important;
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
   font-kerning: none;
-  letter-spacing: 0 !important;
-  line-height: normal;
   background: transparent !important;
 }
 
 .terminal-container :deep(.xterm *) {
   box-sizing: content-box;
-}
-
-.terminal-container :deep(.xterm-rows) {
-  font-family: inherit !important;
-  font-variant-ligatures: none;
-  font-feature-settings: "liga" 0, "calt" 0;
-  font-kerning: none;
-  letter-spacing: 0 !important;
-  line-height: normal !important;
-  white-space: pre !important;
-}
-
-.terminal-container :deep(.xterm-rows span) {
-  font-family: inherit !important;
-  line-height: normal !important;
-  letter-spacing: inherit;
 }
 
 .terminal-container :deep(.xterm-viewport) {

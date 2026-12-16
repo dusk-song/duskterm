@@ -179,6 +179,14 @@ onApp('app:terminal-find', () => {
     detail: { sessionId }
   }));
 });
+onApp('app:terminal-zoom', (event) => {
+  const sessionId = focusedTerminalRuntimeId.value;
+  if (sessionId) {
+    window.dispatchEvent(new CustomEvent('term:zoom', {
+      detail: { sessionId, action: event.detail }
+    }));
+  }
+});
 onApp('app:close-current-panel', () => {
   closeCurrentPanel();
 });
