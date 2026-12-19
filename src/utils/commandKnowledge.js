@@ -94,9 +94,10 @@ function buildCommandKnowledgeIndex(entries = []) {
     };
   });
 
-  triggerRecords.sort((left, right) =>
-    left.trigger.localeCompare(right.trigger) || left.id.localeCompare(right.id)
-  );
+  triggerRecords.sort((left, right) => {
+    if (left.trigger === right.trigger) return left.id.localeCompare(right.id);
+    return left.trigger < right.trigger ? -1 : 1;
+  });
 
   return {
     schemaVersion: KNOWLEDGE_SCHEMA_VERSION,
@@ -173,7 +174,6 @@ function matchKnowledgeTriggers(index, rawQuery, limit = 12) {
     if (seen.has(record.id)) continue;
     seen.add(record.id);
     ids.push(record.id);
-    if (ids.length >= limit) break;
   }
 
   return ids

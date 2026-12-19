@@ -42,12 +42,16 @@ import { useSshStore } from '@/stores/ssh';
 import { useTransfersStore } from '@/stores/transfers';
 import { invokeCommand, listenEvent, isTauriRuntime } from '@/utils/ipc';
 import { getPreferenceDefaults, loadPreference } from '@/utils/preferences';
-import { findMatchedCommandInPayload, matchSensitiveCommand } from '@/utils/sensitiveCommand';
+import { findMatchedCommandInPayload } from '@/utils/sensitiveCommand';
 import { getSessionSyncBadgeState, SYNC_INPUT_CHANNELS_STORAGE_KEY } from '@/utils/syncInputChannels';
 import {
   buildTerminalLineReplacementPayload,
   createTerminalInputState,
-  extractAnchoredTerminalInput,
+  isRecordableCommandHistory,
+  isTerminalHistoryNavigation,
+  isTerminalProtocolReport,
+  readAnchoredTerminalInput,
+  readTerminalLogicalLine,
   replaceTerminalInputState,
   updateTerminalInputState,
 } from '@/utils/terminalCommandHistory';
@@ -80,12 +84,14 @@ const commandHistoryStore = useCommandHistoryStore();
 const commandKnowledgeStore = useCommandKnowledgeStore();
 const securityStore = useSecurityStore();
 const { isDark } = useTheme();
-const QUICK_HINT_DEBOUNCE_MS = 90;
 const QUICK_HINT_MAX_ITEMS = 24;
 const QUICK_HINT_PANEL_MAX_HEIGHT_PX = 200;
-const QUICK_HINT_PANEL_MIN_WIDTH_PX = 320;
+const QUICK_HINT_PANEL_MIN_WIDTH_PX = 390;
 const QUICK_HINT_PANEL_MARGIN_PX = 10;
 const QUICK_HINT_PANEL_GAP_PX = 8;
+const QUICK_HINT_HOLD_MS = 150;
+const SHELL_ECHO_TIMEOUT_MS = 1000;
+const HISTORY_ECHO_TIMEOUT_MS = 10000;
 const defaultKeybindings = getPreferenceDefaults('keybindings');
 const quickHintActivateBinding = ref(defaultKeybindings.selectTerminalSuggestion || 'Alt+ArrowDown');
 const quickHintActivateLabel = computed(() => String(quickHintActivateBinding.value || '')
@@ -109,18 +115,17 @@ refreshQuickHintActivateBinding();
 const securityModalVisible = ref(false);
 const blockedCommandContent = ref('');
 const blockedCommandSeverity = ref('warning');
+const blockedCommandUnverified = ref(false);
 const pendingData = ref(null);
 let pendingHistorySnapshot = null;
 const confirmPassword = ref('');
 const currentInputState = ref(createTerminalInputState());
-const currentInputBuffer = computed({
-  get: () => currentInputState.value.text,
-  set: (value) => {
-    currentInputState.value = replaceTerminalInputState(value);
-  },
-});
-let inputLinePrefix = '';
+const currentInputBuffer = computed(() => currentInputState.value.text);
+let inputLineAnchor = null;
+let lastSubmittedLine = null;
+let lastVerifiedHistoryLine = null;
 const quickHintVisible = ref(false);
+const quickHintPending = ref(false);
 const quickHintItems = ref([]);
 const quickHintSelectedIndex = ref(0);
 const quickHintFocused = ref(false);
@@ -128,6 +133,8 @@ const quickHintPanelRef = ref(null);
 const quickHintPanelStyle = ref({});
 let quickHintDismissedInput = '';
 let quickHintHistoryNavigation = false;
+let quickHintQuery = '';
+let displayedQuickHintQuery = '';
 let pendingKnowledgeUsageId = '';
 const SERIAL_RECEIVE_VISIBLE_KEY_PREFIX = 'serial-receive-visible-v1:';
 const SERIAL_CAPTURE_MAX_CHARS = 5 * 1024 * 1024;
@@ -136,13 +143,22 @@ const knowledgeSensitiveRules = computed(() => commandKnowledgeStore.sensitiveRu
 
 const resetCurrentInputState = () => {
   currentInputState.value = createTerminalInputState();
-  inputLinePrefix = '';
+  inputLineAnchor?.marker.dispose();
+  inputLineAnchor = null;
   quickHintHistoryNavigation = false;
+  quickHintDismissedInput = '';
+  cancelShellCompletionSync();
 };
 
 const captureInputLinePrefix = () => {
-  if (currentInputState.value.text) return;
-  inputLinePrefix = getCursorLogicalLineText();
+  if (inputLineAnchor && !inputLineAnchor.marker.isDisposed) return;
+  const buffer = term?.buffer?.active;
+  const line = readTerminalLogicalLine(buffer, term?.cols);
+  if (!line?.beforeCursor) return;
+  // The previous command can still be on screen when the next input arrives.
+  if (lastSubmittedLine?.marker.line === line.startRow) return;
+  const marker = term.registerMarker(line.startRow - buffer.baseY - buffer.cursorY);
+  if (marker) inputLineAnchor = { prefix: line.beforeCursor, marker };
 };
 
 const syncBadgeState = ref({
@@ -533,11 +549,13 @@ const toggleSerialReceiveVisible = () => {
 const openSecurityModal = (matched, data, historySnapshot = null, knowledgeUsageId = '') => {
   blockedCommandContent.value = matched.content;
   blockedCommandSeverity.value = matched.severity;
+  blockedCommandUnverified.value = !!matched.unverified;
   pendingData.value = data;
   pendingHistorySnapshot = historySnapshot;
   pendingKnowledgeUsageId = knowledgeUsageId;
   confirmPassword.value = '';
   resetCurrentInputState();
+  closeQuickHint();
   securityModalVisible.value = true;
 };
 
@@ -550,12 +568,18 @@ if (terminalPerf) {
 }
 const pendingLargePaste = ref(null);
 let processTerminalInput = null;
+let terminalInputQueue = Promise.resolve();
+const enqueueTerminalInput = (task) => {
+  const operation = terminalInputQueue.then(() => terminalDisposed ? undefined : task());
+  terminalInputQueue = operation.catch((error) => console.error('Terminal input failed:', error));
+  return operation;
+};
 const cancelLargePaste = () => { pendingLargePaste.value = null; };
 const confirmLargePaste = () => {
   const pending = pendingLargePaste.value;
   if (!pending || pending.info.tooLarge) return;
   pendingLargePaste.value = null;
-  nextTick(() => processTerminalInput?.(pending.data, { pasteConfirmed: true }));
+  nextTick(() => enqueueTerminalInput(() => processTerminalInput?.(pending.data, { pasteConfirmed: true })));
 };
 const handlePasteDialogCloseFocus = (event) => {
   event.preventDefault();
@@ -665,10 +689,11 @@ const notifyPrimaryLockIfNeeded = () => {
   toast.info('当前为同步输入主控模式，请在主控会话中输入');
 };
 
-const forwardTerminalInput = async (data) => {
+const forwardTerminalInput = async (data, executedCommand = null) => {
   const detail = {
     panelId: props.sessionId,
     payload: data,
+    executedCommand,
     handledByRouter: false,
     respond: null
   };
@@ -742,9 +767,13 @@ async function handleSecurityConfirm() {
   }
 
   if (pendingData.value) {
-    const sent = await forwardTerminalInput(pendingData.value);
-    if (sent && pendingHistorySnapshot) {
+    const sent = await forwardTerminalInput(pendingData.value, pendingHistorySnapshot?.command || null);
+    if (!sent) return;
+    if (pendingHistorySnapshot) {
+      rememberSubmittedLine(pendingHistorySnapshot.anchor);
       scheduleSubmittedCommandRecord(pendingHistorySnapshot);
+    } else {
+      disposeHistorySnapshot(pendingHistorySnapshot);
     }
     if (sent && pendingKnowledgeUsageId) {
       recordKnowledgeUsage(pendingKnowledgeUsageId);
@@ -761,6 +790,7 @@ async function handleSecurityConfirm() {
 
 function handleSecurityCancel() {
   pendingData.value = null;
+  disposeHistorySnapshot(pendingHistorySnapshot);
   pendingHistorySnapshot = null;
   pendingKnowledgeUsageId = '';
   securityModalVisible.value = false;
@@ -772,6 +802,7 @@ function handleSecurityCancel() {
 
 function openSettings() {
   pendingData.value = null;
+  disposeHistorySnapshot(pendingHistorySnapshot);
   pendingHistorySnapshot = null;
   pendingKnowledgeUsageId = '';
   confirmPassword.value = '';
@@ -799,11 +830,13 @@ let textDecoder = new TextDecoder('utf-8'); // Default
 let serialSendLogDecoder = new TextDecoder('utf-8');
 let quickCommandHandler = null;
 let terminalFocusHandler = null;
-let quickHintDebounceTimer = null;
-let shellCompletionSyncTimer = null;
-let shellCompletionSyncPending = false;
+let shellCompletionSyncPending = null;
+const shellCompletionWaiters = new Set();
+const pendingHistoryRecords = new Set();
 let quickHintPositionRafId = null;
 let quickHintSearchToken = 0;
+let quickHintHoldTimer = null;
+let quickHintPlacement = null;
 let isLayoutDragging = false;
 const layoutDragSources = new Map();
 let dragFitRafId = null;
@@ -986,131 +1019,263 @@ const recordCommandHistory = (command, source = 'terminal') => {
   });
 };
 
-const getCursorLogicalLineText = ({ fullLine = false } = {}) => {
+const readCurrentTerminalInput = () => readAnchoredTerminalInput(
+  term?.buffer?.active, term?.cols, inputLineAnchor,
+);
+
+// A new prompt can arrive after input has already been sent. Re-anchor only
+// when the entire locally tracked line is visible at the actual cursor.
+const reconcileInputAnchor = () => {
+  const state = currentInputState.value;
+  if (!state.reliable || !state.text || /[\r\n]/.test(state.text)) return;
+  if (readCurrentTerminalInput()) return;
   const buffer = term?.buffer?.active;
-  if (!buffer) return '';
-
-  const cursorVisualIndex = Math.max(0, Number(buffer.baseY || 0) + Number(buffer.cursorY || 0));
-  let startIndex = cursorVisualIndex;
-  while (startIndex > 0 && buffer.getLine(startIndex)?.isWrapped) {
-    startIndex -= 1;
-  }
-
-  const parts = [];
-  let endIndex = cursorVisualIndex;
-  if (fullLine) {
-    while (endIndex + 1 < buffer.length && buffer.getLine(endIndex + 1)?.isWrapped) {
-      endIndex += 1;
-    }
-  }
-
-  for (let index = startIndex; index <= endIndex; index += 1) {
-    const line = buffer.getLine(index);
-    if (!line) continue;
-    const text = line.translateToString(false);
-    if (!fullLine && index === cursorVisualIndex) {
-      parts.push(text.slice(0, Math.max(0, Number(buffer.cursorX || 0))));
-    } else {
-      parts.push(text);
-    }
-  }
-
-  const text = parts.join('').replace(/\u00a0/g, ' ');
-  return fullLine ? text.trimEnd() : text;
+  const line = readTerminalLogicalLine(buffer, term?.cols);
+  if (!line?.beforeCursor || !line.text.trimEnd().endsWith(state.text.trimEnd())) return;
+  if (lastSubmittedLine?.marker.line === line.startRow) return;
+  const expectedCursorText = Array.from(state.text).slice(0, state.cursor).join('');
+  const prefix = line.text.trimEnd().slice(0, -state.text.trimEnd().length);
+  if (!prefix || line.beforeCursor !== prefix + expectedCursorText) return;
+  const marker = term.registerMarker(line.startRow - buffer.baseY - buffer.cursorY);
+  if (!marker) return;
+  inputLineAnchor?.marker.dispose();
+  inputLineAnchor = { prefix, marker };
 };
 
-const getSubmittedCommandText = () => {
-  const local = currentInputState.value;
-  if (!local.reliable || !inputLinePrefix) return null;
-  const command = String(local.text || '').trim();
-  if (!command || /[\r\n]/.test(command)) return null;
-  return {
-    command,
-    echoedText: local.text.trimEnd(),
-    linePrefix: inputLinePrefix,
-    source: 'terminal',
-  };
+const cloneInputMarker = (anchor) => {
+  if (!anchor || anchor.marker.isDisposed || term?.buffer?.active?.type !== 'normal') return null;
+  const buffer = term.buffer.active;
+  const marker = term.registerMarker(anchor.marker.line - buffer.baseY - buffer.cursorY);
+  return marker ? { prefix: anchor.prefix, marker } : null;
 };
 
-const terminalContainsSubmittedCommand = (snapshot) => {
-  const buffer = term?.buffer?.active;
-  if (!buffer || !snapshot?.linePrefix || !snapshot?.echoedText) return false;
-  const expected = `${snapshot.linePrefix}${snapshot.echoedText}`;
-  const end = Math.max(0, Number(buffer.baseY || 0) + Number(buffer.cursorY || 0));
-  for (let index = end; index >= Math.max(0, end - 12); index -= 1) {
-    let start = index;
-    while (start > 0 && buffer.getLine(start)?.isWrapped) start -= 1;
-    const parts = [];
-    let cursor = start;
-    do {
-      const line = buffer.getLine(cursor);
+const rememberSubmittedLine = (inputAnchor = inputLineAnchor) => {
+  if (!inputAnchor || inputAnchor.after) return;
+  const anchor = cloneInputMarker(inputAnchor);
+  lastSubmittedLine?.marker.dispose();
+  lastSubmittedLine = anchor;
+};
+
+const createHistorySnapshot = (text, source = 'terminal', unresolved = false) => {
+  const command = String(text || '').trim();
+  if (!command && !unresolved) return null;
+  const snapshot = { command, echoedText: String(text).trimEnd(), source, anchor: null, verified: false,
+    unresolved, revision: commandHistoryStore.revision };
+  if ((!unresolved && !isRecordableCommandHistory(command)) || !commandHistoryStore.enabled) return snapshot;
+
+  const echoed = readCurrentTerminalInput();
+  snapshot.verified = !unresolved && echoed?.text.trimEnd() === snapshot.echoedText;
+  snapshot.anchor = cloneInputMarker(inputLineAnchor);
+  if (!snapshot.anchor && !unresolved) {
+    // A rapidly queued command may be echoed at the next prompt. Search only
+    // forward from the previous submission and use the known prompt prefix.
+    snapshot.anchor = cloneInputMarker(lastSubmittedLine);
+    if (snapshot.anchor) snapshot.anchor.after = true;
+  }
+  return snapshot;
+};
+
+const disposeHistorySnapshot = (snapshot) => {
+  snapshot?.anchor?.marker.dispose();
+};
+
+const finishHistoryRecord = (record, verified, row = record.snapshot.anchor?.marker.line) => {
+  clearTimeout(record.timer);
+  pendingHistoryRecords.delete(record);
+  if (verified && row >= 0 && term?.buffer?.active?.type === 'normal') {
+    const buffer = term.buffer.active;
+    if (row > (lastVerifiedHistoryLine?.line ?? -1)) {
+      lastVerifiedHistoryLine?.dispose();
+      lastVerifiedHistoryLine = term.registerMarker(row - buffer.baseY - buffer.cursorY);
+    }
+  }
+  disposeHistorySnapshot(record.snapshot);
+  if (verified && record.snapshot.revision === commandHistoryStore.revision) {
+    recordCommandHistory(record.snapshot.command, record.snapshot.source);
+  }
+};
+
+const verifyHistoryRecord = (record) => {
+  const snapshot = record.snapshot;
+  if (snapshot.anchor.marker.isDisposed || snapshot.revision !== commandHistoryStore.revision) {
+    finishHistoryRecord(record, false);
+    return;
+  }
+  const buffer = term?.buffer?.normal;
+  if (!buffer) return;
+  if (snapshot.anchor.after) {
+    let row = Math.max(snapshot.anchor.marker.line + 1, (lastVerifiedHistoryLine?.line ?? -1) + 1);
+    const cursorRow = buffer.baseY + buffer.cursorY;
+    while (row <= cursorRow) {
+      const line = readTerminalLogicalLine(buffer, term.cols, row);
       if (!line) break;
-      parts.push(line.translateToString(false));
-      cursor += 1;
-    } while (cursor < buffer.length && buffer.getLine(cursor)?.isWrapped);
-    if (parts.join('').replace(/\u00a0/g, ' ').trimEnd() === expected) return true;
-    index = start;
+      if (line.startRow === row && line.text.trimEnd() === `${snapshot.anchor.prefix}${snapshot.echoedText}`.trimEnd()) {
+        finishHistoryRecord(record, true, row);
+        return;
+      }
+      row = line.endRow + 1;
+    }
+    return;
   }
-  return false;
+  const echoed = readAnchoredTerminalInput(buffer, term?.cols, snapshot.anchor, { atCursor: false });
+  if (snapshot.unresolved && echoed && buffer.baseY + buffer.cursorY > echoed.endRow) {
+    snapshot.command = echoed.text.trim();
+    finishHistoryRecord(record, isRecordableCommandHistory(snapshot.command));
+  } else if (!snapshot.unresolved && echoed?.text.trimEnd() === snapshot.echoedText) {
+    finishHistoryRecord(record, true);
+  }
 };
 
 const scheduleSubmittedCommandRecord = (snapshot) => {
-  if (!snapshot?.command) return;
-  let attempt = 0;
-  const verify = () => {
-    if (terminalContainsSubmittedCommand(snapshot)) {
-      recordCommandHistory(snapshot.command, snapshot.source);
-      return;
-    }
-    attempt += 1;
-    if (attempt < 20) setTimeout(verify, 100);
-  };
-  setTimeout(verify, 0);
-};
-
-const syncInputBufferFromTerminal = ({ refreshHints = true } = {}) => {
-  if (!inputLinePrefix) return '';
-  if (currentInputState.value.reliable) return currentInputState.value.text;
-  const extracted = extractAnchoredTerminalInput(getCursorLogicalLineText(), inputLinePrefix);
-  if (!extracted.reliable) return '';
-  currentInputState.value = replaceTerminalInputState(extracted.text);
-  if (refreshHints) scheduleQuickHintUpdate(extracted.text);
-  return extracted.text;
+  if (!snapshot || (!snapshot.unresolved && !isRecordableCommandHistory(snapshot.command))
+    || !commandHistoryStore.enabled || snapshot.revision !== commandHistoryStore.revision) {
+    disposeHistorySnapshot(snapshot);
+    return;
+  }
+  if (snapshot.verified) {
+    finishHistoryRecord({ snapshot }, true);
+    return;
+  }
+  if (!snapshot.anchor || terminalDisposed) {
+    disposeHistorySnapshot(snapshot);
+    return;
+  }
+  const record = { snapshot, timer: null };
+  record.timer = setTimeout(() => finishHistoryRecord(record, false), HISTORY_ECHO_TIMEOUT_MS);
+  pendingHistoryRecords.add(record);
+  verifyHistoryRecord(record);
 };
 
 const cancelShellCompletionSync = () => {
-  if (shellCompletionSyncTimer) {
-    clearTimeout(shellCompletionSyncTimer);
-    shellCompletionSyncTimer = null;
+  shellCompletionSyncPending = null;
+  for (const resolve of shellCompletionWaiters) resolve(false);
+  shellCompletionWaiters.clear();
+};
+
+const beginShellCompletionSync = (before = readCurrentTerminalInput(), expected = null) => {
+  shellCompletionSyncPending = { before, expected };
+};
+
+const syncInputBufferFromTerminal = () => {
+  if (!shellCompletionSyncPending) return false;
+  let extracted = readCurrentTerminalInput();
+  let redrawn = false;
+  if (!extracted && inputLineAnchor && !inputLineAnchor.marker.isDisposed) {
+    // Tab can print a list and then redraw the same prompt on a new row.
+    // The old marker is no longer the editing location in that case.
+    const buffer = term.buffer.active;
+    const line = readTerminalLogicalLine(buffer, term.cols);
+    if (line && line.startRow > inputLineAnchor.marker.line
+      && line.beforeCursor?.startsWith(inputLineAnchor.prefix)) {
+      const marker = term.registerMarker(line.startRow - buffer.baseY - buffer.cursorY);
+      if (marker) {
+        const anchor = { prefix: inputLineAnchor.prefix, marker };
+        extracted = readAnchoredTerminalInput(buffer, term.cols, anchor);
+        if (extracted) {
+          inputLineAnchor.marker.dispose();
+          inputLineAnchor = anchor;
+          redrawn = true;
+        } else marker.dispose();
+      }
+    }
   }
-  shellCompletionSyncPending = false;
+  if (!extracted) return false;
+  const before = shellCompletionSyncPending.before;
+  const expected = shellCompletionSyncPending.expected;
+  // A parsed frame containing the old line is not proof that the Shell has
+  // handled a history or completion key yet.
+  if (expected !== null && extracted.text.trimEnd() !== expected.trimEnd()) return false;
+  if (expected === null && !redrawn && before && before.text === extracted.text && before.cursor === extracted.cursor) return false;
+  currentInputState.value = { text: extracted.text, cursor: extracted.cursor, reliable: true };
+  shellCompletionSyncPending = null;
+  for (const resolve of shellCompletionWaiters) resolve(true);
+  shellCompletionWaiters.clear();
+  return true;
 };
 
-const scheduleShellCompletionSync = () => {
-  if (!shellCompletionSyncPending) return;
-  if (shellCompletionSyncTimer) clearTimeout(shellCompletionSyncTimer);
-  shellCompletionSyncTimer = setTimeout(() => {
-    shellCompletionSyncTimer = null;
-    if (!shellCompletionSyncPending) return;
-    syncInputBufferFromTerminal({ refreshHints: !quickHintHistoryNavigation });
-    shellCompletionSyncPending = false;
-  }, 80);
+const waitForShellCompletion = () => {
+  if (!shellCompletionSyncPending) return Promise.resolve(currentInputState.value.reliable);
+  return new Promise((resolve) => {
+    const finish = (result) => {
+      clearTimeout(timer);
+      shellCompletionWaiters.delete(finish);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish(false), SHELL_ECHO_TIMEOUT_MS);
+    shellCompletionWaiters.add(finish);
+  });
 };
 
-const closeQuickHint = () => {
-  cancelQuickHintDebounce();
-  quickHintSearchToken += 1;
+const waitForTrackedInputEcho = async () => {
+  const echoed = readCurrentTerminalInput();
+  const needsEcho = !shellCompletionSyncPending && currentInputState.value.reliable && !!currentInputBuffer.value
+    && !!inputLineAnchor && !/[\r\n]/.test(currentInputBuffer.value)
+    && echoed?.text.trimEnd() !== currentInputBuffer.value.trimEnd();
+  if (needsEcho) beginShellCompletionSync(echoed, currentInputBuffer.value);
+  const synchronized = await waitForShellCompletion();
+  if (!synchronized && needsEcho) cancelShellCompletionSync();
+  return synchronized;
+};
+
+const handleTerminalOutputParsed = () => {
+  if (terminalDisposed || isSerialSession.value) return;
+  for (const record of pendingHistoryRecords) verifyHistoryRecord(record);
+  if (term?.buffer?.active?.type !== 'normal') {
+    resetCurrentInputState();
+    closeQuickHint();
+    return;
+  }
+  syncInputBufferFromTerminal();
+  reconcileInputAnchor();
+  const echoed = readCurrentTerminalInput();
+  if (currentInputState.value.reliable && echoed?.text === currentInputBuffer.value
+    && echoed.cursor !== currentInputState.value.cursor) {
+    currentInputState.value = { ...currentInputState.value, cursor: echoed.cursor };
+  }
+  scheduleQuickHintUpdate(currentInputBuffer.value);
+};
+
+const hideQuickHintPanel = () => {
+  displayedQuickHintQuery = '';
   quickHintVisible.value = false;
+  quickHintPending.value = false;
   quickHintItems.value = [];
   quickHintSelectedIndex.value = 0;
   quickHintFocused.value = false;
   quickHintPanelStyle.value = {};
+  quickHintPlacement = null;
 };
 
-const cancelQuickHintDebounce = () => {
-  if (!quickHintDebounceTimer) return;
-  clearTimeout(quickHintDebounceTimer);
-  quickHintDebounceTimer = null;
+const cancelQuickHintHold = () => {
+  if (quickHintHoldTimer === null) return;
+  clearTimeout(quickHintHoldTimer);
+  quickHintHoldTimer = null;
+};
+
+const closeQuickHint = () => {
+  if (!quickHintQuery && !quickHintVisible.value && !displayedQuickHintQuery && !quickHintPending.value) return;
+  quickHintSearchToken += 1;
+  quickHintQuery = '';
+  quickHintPending.value = false;
+  cancelQuickHintHold();
+  hideQuickHintPanel();
+};
+
+// Keep the displayed suggestions briefly while the newest keystroke is being
+// echoed and matched. Only the current, verified result can be selected.
+const holdQuickHint = ({ invalidate = false } = {}) => {
+  if (invalidate && quickHintQuery) {
+    quickHintSearchToken += 1;
+    quickHintQuery = '';
+  }
+  quickHintPending.value = true;
+  quickHintFocused.value = false;
+  if (quickHintVisible.value && quickHintHoldTimer === null) {
+    quickHintHoldTimer = setTimeout(() => {
+      quickHintHoldTimer = null;
+      hideQuickHintPanel();
+    }, QUICK_HINT_HOLD_MS);
+  }
 };
 
 const cancelQuickHintPositionUpdate = () => {
@@ -1123,8 +1288,13 @@ const ensureQuickHintItemVisible = () => {
   nextTick(() => {
     const panel = quickHintPanelRef.value;
     if (!panel) return;
+    const list = panel.querySelector('.quick-hint-list');
     const current = panel.querySelector(`.quick-hint-item[data-index="${quickHintSelectedIndex.value}"]`);
-    current?.scrollIntoView({ block: 'nearest' });
+    if (!list || !current) return;
+    const listRect = list.getBoundingClientRect();
+    const itemRect = current.getBoundingClientRect();
+    if (itemRect.top < listRect.top) list.scrollTop -= listRect.top - itemRect.top;
+    else if (itemRect.bottom > listRect.bottom) list.scrollTop += itemRect.bottom - listRect.bottom;
   });
 };
 
@@ -1135,19 +1305,34 @@ const updateQuickHintPosition = () => {
   if (!wrapper || !container || !term?.textarea) return;
 
   const panel = quickHintPanelRef.value;
+  if (!panel) return;
   const wrapperRect = wrapper.getBoundingClientRect();
   const containerRect = container.getBoundingClientRect();
   const caretRect = term.textarea.getBoundingClientRect();
 
-  const availableWidth = Math.max(240, containerRect.width - QUICK_HINT_PANEL_MARGIN_PX * 2);
-  const targetWidth = Math.floor(containerRect.width * (1 / 3));
-  const panelWidth = Math.max(260, Math.min(availableWidth, targetWidth));
-  const panelHeight = Math.min(
-    QUICK_HINT_PANEL_MAX_HEIGHT_PX,
-    panel?.offsetHeight || QUICK_HINT_PANEL_MAX_HEIGHT_PX
-  );
+  const availableWidth = Math.max(0, containerRect.width - QUICK_HINT_PANEL_MARGIN_PX * 2);
+  const targetWidth = Math.floor(containerRect.width / 2);
+  const panelWidth = Math.min(availableWidth, Math.max(QUICK_HINT_PANEL_MIN_WIDTH_PX, targetWidth));
+  const list = panel?.querySelector('.quick-hint-list');
+  const guide = panel?.querySelector('.quick-hint-guide');
+  const desiredHeight = Math.min(QUICK_HINT_PANEL_MAX_HEIGHT_PX,
+    (list?.scrollHeight || 0) + (guide?.offsetHeight || 0) + 2);
+  const spaceBelow = Math.max(0, containerRect.bottom - caretRect.bottom - QUICK_HINT_PANEL_MARGIN_PX - QUICK_HINT_PANEL_GAP_PX);
+  const spaceAbove = Math.max(0, caretRect.top - containerRect.top - QUICK_HINT_PANEL_MARGIN_PX - QUICK_HINT_PANEL_GAP_PX);
+  const selected = list?.querySelector(`[data-index="${quickHintSelectedIndex.value}"]`);
+  const minimumHeight = (guide?.offsetHeight || 0) + (selected?.offsetHeight || 0) + 2;
+  const previousSpace = quickHintPlacement === 'above' ? spaceAbove : spaceBelow;
+  const placeAbove = quickHintPlacement && previousSpace >= minimumHeight
+    ? quickHintPlacement === 'above'
+    : spaceBelow < desiredHeight && spaceAbove > spaceBelow;
+  quickHintPlacement = placeAbove ? 'above' : 'below';
+  const preferredHeight = Math.min(desiredHeight, placeAbove ? spaceAbove : spaceBelow);
+  const panelHeight = preferredHeight < minimumHeight
+    ? Math.min(desiredHeight, Math.max(0, containerRect.height - QUICK_HINT_PANEL_MARGIN_PX * 2))
+    : preferredHeight;
 
-  let left = caretRect.left - wrapperRect.left;
+  const previousLeft = Number.parseFloat(quickHintPanelStyle.value.left);
+  let left = Number.isFinite(previousLeft) ? previousLeft : caretRect.left - wrapperRect.left;
   left = Math.max(
     containerRect.left - wrapperRect.left + QUICK_HINT_PANEL_MARGIN_PX,
     Math.min(
@@ -1156,22 +1341,22 @@ const updateQuickHintPosition = () => {
     )
   );
 
-  let top = caretRect.bottom - wrapperRect.top + QUICK_HINT_PANEL_GAP_PX;
-  const maxBottom = containerRect.bottom - wrapperRect.top - QUICK_HINT_PANEL_MARGIN_PX;
-  if (top + panelHeight > maxBottom) {
-    top = caretRect.top - wrapperRect.top - panelHeight - QUICK_HINT_PANEL_GAP_PX;
-  }
+  const preferredTop = placeAbove
+    ? caretRect.top - wrapperRect.top - panelHeight - QUICK_HINT_PANEL_GAP_PX
+    : caretRect.bottom - wrapperRect.top + QUICK_HINT_PANEL_GAP_PX;
+  const top = Math.max(containerRect.top - wrapperRect.top + QUICK_HINT_PANEL_MARGIN_PX,
+    Math.min(preferredTop, containerRect.bottom - wrapperRect.top - panelHeight - QUICK_HINT_PANEL_MARGIN_PX));
 
-  const minTop = containerRect.top - wrapperRect.top + QUICK_HINT_PANEL_MARGIN_PX;
-  top = Math.max(minTop, top);
-
-  quickHintPanelStyle.value = {
+  const style = {
     left: `${Math.round(left)}px`,
     top: `${Math.round(top)}px`,
     width: `${Math.round(panelWidth)}px`,
-    maxHeight: `${QUICK_HINT_PANEL_MAX_HEIGHT_PX}px`,
-    minWidth: `${Math.min(QUICK_HINT_PANEL_MIN_WIDTH_PX, panelWidth)}px`
+    maxHeight: `${Math.floor(panelHeight)}px`,
   };
+  if (Object.keys(style).some((key) => style[key] !== quickHintPanelStyle.value[key])) {
+    quickHintPanelStyle.value = style;
+  }
+  ensureQuickHintItemVisible();
 };
 
 const scheduleQuickHintPositionUpdate = () => {
@@ -1184,7 +1369,7 @@ const scheduleQuickHintPositionUpdate = () => {
 };
 
 const moveQuickHintSelection = (offset) => {
-  if (!quickHintVisible.value || quickHintItems.value.length === 0) return;
+  if (!canSelectQuickHint()) return;
   const size = quickHintItems.value.length;
   const next = (quickHintSelectedIndex.value + offset + size) % size;
   quickHintSelectedIndex.value = next;
@@ -1210,15 +1395,15 @@ const areQuickHintItemsSame = (nextItems) => {
 
 const normalizeQuickHintQuery = (rawInput) => String(rawInput ?? '').trim().toLowerCase();
 
-const resolveQuickHintDebounceMs = (query) => {
-  if (query.length <= 2) return 60;
-  return QUICK_HINT_DEBOUNCE_MS;
-};
+const canSelectQuickHint = () => quickHintVisible.value && !quickHintPending.value
+  && quickHintItems.value.length > 0
+  && displayedQuickHintQuery === normalizeQuickHintQuery(currentInputBuffer.value);
 
 const collectQuickHintMatchesAsync = async (query, token) => {
-  if (!commandKnowledgeStore.loaded) {
-    await commandKnowledgeStore.loadEntries();
-  }
+  await Promise.all([
+    commandKnowledgeStore.loaded ? null : commandKnowledgeStore.loadEntries(),
+    commandHistoryStore.enabled && !commandHistoryStore.loaded ? commandHistoryStore.loadEntries() : null,
+  ]);
   if (token !== quickHintSearchToken) return null;
   const knowledgeItems = commandKnowledgeStore.matchTriggers(query, QUICK_HINT_MAX_ITEMS)
     .map((entry) => ({
@@ -1228,7 +1413,7 @@ const collectQuickHintMatchesAsync = async (query, token) => {
     }));
 
   const seenCmds = new Set(knowledgeItems.map(item => String(item.command || '')));
-  const historyItems = query.length >= 2
+  const historyItems = query.length >= 1
     ? commandHistoryStore.matches(query, {
       excludedCommands: seenCmds,
       limit: 10,
@@ -1239,7 +1424,7 @@ const collectQuickHintMatchesAsync = async (query, token) => {
 };
 
 const updateQuickHintMatches = async (rawInput) => {
-  if (quickHintHistoryNavigation) {
+  if (quickHintHistoryNavigation || !props.active || !props.focused || securityModalVisible.value || terminalTransferOwned.value) {
     closeQuickHint();
     return;
   }
@@ -1248,22 +1433,21 @@ const updateQuickHintMatches = async (rawInput) => {
     closeQuickHint();
     return;
   }
-  if (!inputLinePrefix || currentInputState.value.reliable === false) {
+  if (!inputLineAnchor || currentInputState.value.reliable === false || /[\r\n]/.test(rawInput)) {
     closeQuickHint();
     return;
   }
-  const echoed = extractAnchoredTerminalInput(
-    getCursorLogicalLineText({ fullLine: true }),
-    inputLinePrefix,
-  );
-  if (!echoed.reliable || echoed.text.trimEnd() !== currentInputBuffer.value.trimEnd()) {
-    closeQuickHint();
+  const echoed = readCurrentTerminalInput();
+  if (!echoed || echoed.text.trimEnd() !== currentInputBuffer.value.trimEnd()) {
+    holdQuickHint({ invalidate: true });
     return;
   }
 
+  if (displayedQuickHintQuery !== query) holdQuickHint();
+  quickHintQuery = query;
   const token = ++quickHintSearchToken;
   const result = await collectQuickHintMatchesAsync(query, token);
-  if (!result || token !== quickHintSearchToken) return;
+  if (!result || token !== quickHintSearchToken || query !== normalizeQuickHintQuery(currentInputBuffer.value)) return;
 
   const { knowledgeItems, historyItems } = result;
 
@@ -1276,27 +1460,32 @@ const updateQuickHintMatches = async (rawInput) => {
   const nextItems = [...knowledgeItems, ...histItems];
 
   if (nextItems.length === 0) {
-    closeQuickHint();
+    if (quickHintVisible.value) holdQuickHint();
+    else quickHintPending.value = false;
     return;
   }
 
+  const changedQuery = displayedQuickHintQuery !== query;
   const sameItems = areQuickHintItemsSame(nextItems);
   if (!sameItems) {
+    const selectedId = quickHintItems.value[quickHintSelectedIndex.value]?.id;
     quickHintItems.value = nextItems;
-    if (quickHintSelectedIndex.value >= nextItems.length) {
-      quickHintSelectedIndex.value = 0;
-    }
+    const selectedIndex = changedQuery ? -1 : nextItems.findIndex((item) => item.id === selectedId);
+    quickHintSelectedIndex.value = selectedIndex < 0 ? 0 : selectedIndex;
   }
 
+  cancelQuickHintHold();
+  quickHintPending.value = false;
   quickHintVisible.value = true;
-  quickHintFocused.value = false;
+  if (changedQuery) quickHintFocused.value = false;
+  displayedQuickHintQuery = query;
   scheduleQuickHintPositionUpdate();
   if (!sameItems) {
     ensureQuickHintItemVisible();
   }
 };
 
-const scheduleQuickHintUpdate = (rawInput) => {
+const scheduleQuickHintUpdate = (rawInput, { refresh = false } = {}) => {
   if (quickHintHistoryNavigation) {
     closeQuickHint();
     return;
@@ -1310,13 +1499,21 @@ const scheduleQuickHintUpdate = (rawInput) => {
     quickHintDismissedInput = '';
   }
   const query = normalizeQuickHintQuery(rawInput);
-  cancelQuickHintDebounce();
-  quickHintDebounceTimer = setTimeout(() => {
-    quickHintDebounceTimer = null;
-    updateQuickHintMatches(rawInput).catch((error) => {
-      console.error('Quick hint async match failed:', error);
-    });
-  }, resolveQuickHintDebounceMs(query));
+  if (!query || input.length > 4096 || !currentInputState.value.reliable) {
+    closeQuickHint();
+    return;
+  }
+  const echoed = readCurrentTerminalInput();
+  if (!echoed || echoed.text.trimEnd() !== currentInputBuffer.value.trimEnd()) {
+    holdQuickHint({ invalidate: true });
+    return;
+  }
+  if (!refresh && query === quickHintQuery) return;
+  if (refresh && quickHintVisible.value) holdQuickHint();
+  quickHintQuery = query;
+  updateQuickHintMatches(rawInput).catch((error) => {
+    console.error('Quick hint async match failed:', error);
+  });
 };
 
 const activateQuickHintSelection = async () => {
@@ -1324,7 +1521,7 @@ const activateQuickHintSelection = async () => {
 
   quickHintHistoryNavigation = false;
   quickHintDismissedInput = '';
-  if (quickHintVisible.value && quickHintItems.value.length > 0) {
+  if (canSelectQuickHint()) {
     quickHintFocused.value = true;
     quickHintSelectedIndex.value = Math.min(
       quickHintSelectedIndex.value,
@@ -1335,12 +1532,13 @@ const activateQuickHintSelection = async () => {
   }
 
   captureInputLinePrefix();
-  const synchronizedInput = syncInputBufferFromTerminal({ refreshHints: false });
-  const input = synchronizedInput || currentInputBuffer.value;
+  reconcileInputAnchor();
+  if (!await waitForTrackedInputEcho()) return false;
+  const input = currentInputBuffer.value;
   if (!normalizeQuickHintQuery(input)) return false;
 
   await updateQuickHintMatches(input);
-  if (!quickHintVisible.value || quickHintItems.value.length === 0) return false;
+  if (!canSelectQuickHint()) return false;
   quickHintFocused.value = true;
   quickHintSelectedIndex.value = Math.min(
     quickHintSelectedIndex.value,
@@ -1350,16 +1548,64 @@ const activateQuickHintSelection = async () => {
   return true;
 };
 
-const replaceCurrentTerminalLine = (command) => {
+const terminalReplacementOptions = () => ({
+  applicationCursor: !!term?.modes.applicationCursorKeysMode,
+  // Windows ConPTY can consume the paste markers and deliver the line breaks
+  // directly to the local Shell. Sync peers may also use different modes.
+  bracketedPaste: !isLocalSession.value && !isCurrentSessionSyncSource() && !!term?.modes.bracketedPasteMode,
+});
+
+const prepareTerminalReplacement = async (command, { execute = false } = {}) => {
+  if (isSerialSession.value || terminalTransferOwned.value || securityModalVisible.value
+    || currentSession.value?.status !== 'connected' || term?.buffer?.active?.type !== 'normal') return null;
+  if (shouldLockInputByPrimaryMode()) {
+    notifyPrimaryLockIfNeeded();
+    return null;
+  }
+  captureInputLinePrefix();
+  if (!await waitForTrackedInputEcho()) {
+    toast.warning('终端当前输入尚未同步，请稍后重试');
+    return null;
+  }
+  reconcileInputAnchor();
+  if (!inputLineAnchor) {
+    toast.warning('终端输入位置尚未确认，请等待 Shell 提示符');
+    return null;
+  }
   const text = String(command || '').trim();
   if (!text) return null;
-
   const currentInput = currentInputBuffer.value;
+  if (currentInput && readCurrentTerminalInput()?.text.trimEnd() !== currentInput.trimEnd()) {
+    toast.warning('终端当前输入尚未同步，请稍后重试');
+    return null;
+  }
+  const payload = buildTerminalLineReplacementPayload(text, currentInput, { ...terminalReplacementOptions(), execute });
+  if (payload === null) {
+    toast.warning(/[\r\n]/.test(text) ? '当前终端无法安全填入多行命令' : '命令包含无法填入的控制字符');
+    return null;
+  }
+  return { text, payload };
+};
+
+const replaceCurrentTerminalLine = async (command) => {
+  const replacement = await prepareTerminalReplacement(command);
+  if (!replacement) return false;
+  const { text, payload } = replacement;
   quickHintHistoryNavigation = false;
   quickHintDismissedInput = text;
   closeQuickHint();
-  const sent = forwardTerminalInput(buildTerminalLineReplacementPayload(text, currentInput));
+  const previous = currentInputState.value;
+  const before = readCurrentTerminalInput();
   currentInputState.value = replaceTerminalInputState(text);
+  if (!/[\r\n]/.test(text) && inputLineAnchor && before?.text.trimEnd() !== text.trimEnd()) {
+    beginShellCompletionSync(before, text);
+  }
+  const sent = await forwardTerminalInput(payload);
+  if (!sent) {
+    currentInputState.value = previous;
+    cancelShellCompletionSync();
+    quickHintDismissedInput = '';
+  }
   term?.focus();
   return sent;
 };
@@ -1371,8 +1617,8 @@ const recordKnowledgeUsage = (id) => {
   });
 };
 
-const applyQuickHintSelection = () => {
-  if (!quickHintVisible.value || quickHintItems.value.length === 0) return false;
+const applyQuickHintSelection = async () => {
+  if (!canSelectQuickHint()) return false;
   const selected = quickHintItems.value[quickHintSelectedIndex.value];
   const command = String(selected?.command || '').trim();
   if (!command) {
@@ -1380,12 +1626,10 @@ const applyQuickHintSelection = () => {
     return false;
   }
 
-  const sent = replaceCurrentTerminalLine(command);
+  const sent = await replaceCurrentTerminalLine(command);
   if (!sent) return false;
   if (selected?._source === 'knowledge' && selected?.id) {
-    void sent.then((wasSent) => {
-      if (wasSent) recordKnowledgeUsage(selected.id);
-    });
+    recordKnowledgeUsage(selected.id);
   }
   return true;
 };
@@ -1393,13 +1637,22 @@ const applyQuickHintSelection = () => {
 const handleQuickHintPointerDown = (event) => {
   if (!quickHintVisible.value) return;
   const panel = quickHintPanelRef.value;
+  if (!panel) return;
   if (panel?.contains(event.target)) return;
   closeQuickHint();
 };
 
 const handleQuickHintItemClick = (index) => {
-  quickHintSelectedIndex.value = index;
-  applyQuickHintSelection();
+  if (!canSelectQuickHint()) return;
+  const id = quickHintItems.value[index]?.id;
+  const query = displayedQuickHintQuery;
+  void enqueueTerminalInput(() => {
+    if (!canSelectQuickHint() || query !== displayedQuickHintQuery) return false;
+    const selection = quickHintItems.value.findIndex((item) => item.id === id);
+    if (selection < 0) return false;
+    quickHintSelectedIndex.value = selection;
+    return applyQuickHintSelection();
+  });
 };
 
 function scheduleTerminalZoom() {
@@ -1806,7 +2059,10 @@ let terminalDisposed = false;
 const enqueueTerminalOutput = (chunk) => {
   if (!term || terminalDisposed || !chunk) return;
   if (!outputWriter) {
-    outputWriter = createTerminalOutput({ write: (text, done) => term.write(text, done) });
+    outputWriter = createTerminalOutput({
+      write: (text, done) => term.write(text, done),
+      onParsed: handleTerminalOutputParsed,
+    });
     if (terminalPerf) terminalPerf.output = outputWriter.stats;
   }
   outputWriter.enqueue(chunk);
@@ -1988,7 +2244,7 @@ function handleTerminalCustomKeyEvent(event) {
   if (matchesTerminalShortcut(event, quickHintActivateBinding.value)) {
     event.preventDefault();
     event.stopPropagation();
-    void activateQuickHintSelection().catch((error) => {
+    void enqueueTerminalInput(activateQuickHintSelection).catch((error) => {
       console.error('Activate terminal suggestion failed:', error);
     });
     return false;
@@ -2233,8 +2489,17 @@ watch(() => props.active, (active) => {
     return;
   }
   cancelTerminalZoom();
+  closeQuickHint();
   clearTimeout(resizeTimeout);
   resizeTimeout = null;
+});
+
+watch(() => props.focused, (focused) => {
+  if (!focused) closeQuickHint();
+});
+
+watch(() => [commandHistoryStore.enabled, commandHistoryStore.entries, commandKnowledgeStore.entries], () => {
+  if (currentInputBuffer.value) scheduleQuickHintUpdate(currentInputBuffer.value, { refresh: true });
 });
 
 // --- Context Menu ---
@@ -2260,20 +2525,23 @@ const handleMenuSelect = async (key) => {
 async function executeKnowledgeCommand(detail, command) {
   const text = String(command || '').trim();
   if (!text) return;
-  captureInputLinePrefix();
-  syncInputBufferFromTerminal({ refreshHints: false });
-  const payload = `${buildTerminalLineReplacementPayload(text, currentInputBuffer.value)}\r`;
-  const historySnapshot = {
-    command: text,
-    echoedText: text,
-    linePrefix: inputLinePrefix,
-    source: 'knowledge',
-  };
+  let payload = '\r';
+  if (/[\r\n]/.test(text)) {
+    const replacement = await prepareTerminalReplacement(text, { execute: true });
+    if (!replacement) return;
+    payload = replacement.payload;
+  } else {
+    if (!await replaceCurrentTerminalLine(text)) return;
+    if (!await waitForShellCompletion()) {
+      toast.warning('填入结果尚未确认，请核对终端内容后再执行');
+      return;
+    }
+  }
+  const historySnapshot = createHistorySnapshot(text, 'knowledge');
 
   closeQuickHint();
-  resetCurrentInputState();
 
-  const matched = findMatchedCommandInPayload(payload, knowledgeSensitiveRules.value);
+  const matched = findMatchedCommandInPayload(text, knowledgeSensitiveRules.value);
   const requiresTerminalConfirmation = matched
     && (!detail?.securityConfirmed || matched.severity === 'critical');
   if (requiresTerminalConfirmation) {
@@ -2281,11 +2549,13 @@ async function executeKnowledgeCommand(detail, command) {
     return;
   }
 
-  const sent = await forwardTerminalInput(payload);
+  const sent = await forwardTerminalInput(payload, text);
   if (sent) {
+    rememberSubmittedLine();
+    resetCurrentInputState();
     scheduleSubmittedCommandRecord(historySnapshot);
     recordKnowledgeUsage(detail?.id);
-  }
+  } else disposeHistorySnapshot(historySnapshot);
   term?.focus();
 }
 
@@ -2297,18 +2567,13 @@ function handleKnowledgeCommandEvent(event) {
   if (typeof command !== 'string' || command.length === 0) return;
 
   if (detail?.execute) {
-    void executeKnowledgeCommand(detail, command);
+    void enqueueTerminalInput(() => executeKnowledgeCommand(detail, command));
     return;
   }
 
-  captureInputLinePrefix();
-  syncInputBufferFromTerminal({ refreshHints: false });
-  const sent = replaceCurrentTerminalLine(command);
-  if (sent && detail?.id) {
-    void sent.then((wasSent) => {
-      if (wasSent) recordKnowledgeUsage(detail.id);
-    });
-  }
+  void enqueueTerminalInput(async () => {
+    if (await replaceCurrentTerminalLine(command)) recordKnowledgeUsage(detail?.id);
+  });
 }
 
 onMounted(async () => {
@@ -2471,7 +2736,7 @@ onMounted(async () => {
     applyTerminalTheme();
 
     // Handle user input
-    processTerminalInput = (data, { pasteConfirmed = false } = {}) => {
+    processTerminalInput = async (data, { pasteConfirmed = false } = {}) => {
       try {
         if (terminalTransferOwned.value) return;
         const session = sshStore.sessions.find(s => s.id === props.sessionId);
@@ -2504,7 +2769,7 @@ onMounted(async () => {
         if (isSerialSession.value) {
           closeQuickHint();
           resetCurrentInputState();
-          forwardTerminalInput(data);
+          await forwardTerminalInput(data);
           return;
         }
 
@@ -2521,65 +2786,60 @@ onMounted(async () => {
           }
         }
 
+        if (term?.buffer?.active?.type === 'alternate') {
+          closeQuickHint();
+          resetCurrentInputState();
+          const matched = data.length > 1 && /[\r\n]/.test(data) && !isCurrentSessionSyncSource()
+            ? findMatchedCommandInPayload(data, knowledgeSensitiveRules.value)
+            : null;
+          if (matched) openSecurityModal(matched, data);
+          else await forwardTerminalInput(data);
+          return;
+        }
+
         if (quickHintVisible.value && quickHintFocused.value) {
-          if (data === '\x1b[A') {
+          if (data === '\x1b[A' || data === '\x1bOA') {
             moveQuickHintSelection(-1);
             return;
           }
-          if (data === '\x1b[B') {
+          if (data === '\x1b[B' || data === '\x1bOB') {
             moveQuickHintSelection(1);
             return;
           }
           if (data === '\x1b') {
+            quickHintDismissedInput = currentInputBuffer.value;
             closeQuickHint();
             return;
           }
           if (data === '\r' || data === '\n' || data === '\t') {
-            applyQuickHintSelection();
+            await applyQuickHintSelection();
             return;
           }
 
-          // 选择模式下输入其他按键时，退出弹层并将按键继续交给终端。
-          closeQuickHint();
+          // 继续编辑时退出选择模式，让同一个弹层随匹配结果更新。
+          quickHintFocused.value = false;
         } else if (quickHintVisible.value && data === '\x1b') {
+          quickHintDismissedInput = currentInputBuffer.value;
           closeQuickHint();
           return;
         }
 
-        if (data === '\x1b[A' || data === '\x1b[B') {
+        if (isTerminalHistoryNavigation(data)) {
           // 未通过快捷键进入选择模式时，方向键始终属于 shell history。
           quickHintHistoryNavigation = true;
           closeQuickHint();
         }
 
-        if (data === '\t') {
-          captureInputLinePrefix();
-          currentInputState.value = updateTerminalInputState(currentInputState.value, data);
-          shellCompletionSyncPending = true;
-          forwardTerminalInput(data);
-          return;
-        }
-
         const isEnter = data === '\r' || data === '\n';
-        const isPasteWithNewline = pasteConfirmed || (data.length > 1 && (data.includes('\r') || data.includes('\n')));
+        const bracketedPaste = data.startsWith('\x1b[200~') && data.endsWith('\x1b[201~');
+        const isPasteWithNewline = (!bracketedPaste || !terminalReplacementOptions().bracketedPaste)
+          && data.length > 1 && /[\r\n]/.test(data);
         const routedBySync = isCurrentSessionSyncSource();
 
         if (routedBySync && isPasteWithNewline) {
           resetCurrentInputState();
           closeQuickHint();
-          forwardTerminalInput(data);
-          return;
-        }
-
-        if (routedBySync && isEnter) {
-          syncInputBufferFromTerminal({ refreshHints: false });
-          cancelShellCompletionSync();
-          const historySnapshot = getSubmittedCommandText();
-          resetCurrentInputState();
-          closeQuickHint();
-          void forwardTerminalInput(data).then((sent) => {
-            if (sent && historySnapshot) scheduleSubmittedCommandRecord(historySnapshot);
-          });
+          await forwardTerminalInput(data);
           return;
         }
 
@@ -2591,33 +2851,46 @@ onMounted(async () => {
           }
           resetCurrentInputState();
           closeQuickHint();
-          forwardTerminalInput(data);
+          await forwardTerminalInput(data);
           return;
         }
 
-        if (!routedBySync && isEnter) {
-          syncInputBufferFromTerminal({ refreshHints: false });
-          cancelShellCompletionSync();
-          const historySnapshot = getSubmittedCommandText();
-          const matched = matchSensitiveCommand(historySnapshot?.command || '', knowledgeSensitiveRules.value);
-          if (matched) {
+        if (isEnter) {
+          const synchronized = await waitForShellCompletion();
+          if (terminalDisposed || terminalTransferOwned.value || currentSession.value?.status !== 'connected') return;
+          if (!synchronized && shellCompletionSyncPending?.expected !== null && shellCompletionSyncPending?.expected !== undefined) {
+            const actual = readCurrentTerminalInput();
+            if (actual) currentInputState.value = { text: actual.text, cursor: actual.cursor, reliable: true };
+            else currentInputState.value = { text: '', cursor: 0, reliable: false };
+            cancelShellCompletionSync();
+            toast.warning('填入结果尚未确认，请核对终端内容后再按 Enter');
+            return;
+          }
+          reconcileInputAnchor();
+          const command = synchronized ? currentInputBuffer.value : '';
+          const historySnapshot = createHistorySnapshot(command, 'terminal', !synchronized && !!readCurrentTerminalInput());
+          if (!synchronized && shellCompletionSyncPending && inputLineAnchor && knowledgeSensitiveRules.value.length) {
+            const critical = knowledgeSensitiveRules.value.some((rule) => rule.severity === 'critical');
+            openSecurityModal({
+              content: 'Shell 尚未回显最新输入，无法核对命令内容。请确认终端中的命令。',
+              severity: critical ? 'critical' : 'warning',
+              unverified: true,
+            }, data, historySnapshot);
+            return;
+          }
+          const matched = findMatchedCommandInPayload(command, knowledgeSensitiveRules.value);
+          if (matched && !routedBySync) {
             openSecurityModal(matched, data, historySnapshot);
             return;
           }
-          resetCurrentInputState();
+          quickHintDismissedInput = currentInputBuffer.value;
           closeQuickHint();
-          void forwardTerminalInput(data).then((sent) => {
-            if (sent && historySnapshot) scheduleSubmittedCommandRecord(historySnapshot);
-          });
-          return;
-        }
-
-        if (data === '\u007f' || data === '\b') {
-          quickHintHistoryNavigation = false;
-          captureInputLinePrefix();
-          currentInputState.value = updateTerminalInputState(currentInputState.value, data);
-          scheduleQuickHintUpdate(currentInputBuffer.value);
-          forwardTerminalInput(data);
+          const sent = await forwardTerminalInput(data, command || null);
+          if (sent) {
+            rememberSubmittedLine();
+            resetCurrentInputState();
+            scheduleSubmittedCommandRecord(historySnapshot);
+          } else disposeHistorySnapshot(historySnapshot);
           return;
         }
 
@@ -2625,49 +2898,60 @@ onMounted(async () => {
           cancelShellCompletionSync();
           resetCurrentInputState();
           closeQuickHint();
-          forwardTerminalInput(data);
+          await forwardTerminalInput(data);
           return;
         }
 
         const isControlSequence = data.startsWith('\x1b') || /^[\u0000-\u001F\u007F]$/.test(data);
-        if (!isControlSequence) {
+        if (!isControlSequence || bracketedPaste || data === '\u007f' || data === '\b') {
           quickHintHistoryNavigation = false;
-          captureInputLinePrefix();
-          currentInputState.value = updateTerminalInputState(currentInputState.value, data);
-          scheduleQuickHintUpdate(currentInputBuffer.value);
-        } else if (data === '\x1b') {
-          currentInputState.value = updateTerminalInputState(currentInputState.value, data);
-          closeQuickHint();
-        } else {
-          captureInputLinePrefix();
-          currentInputState.value = updateTerminalInputState(currentInputState.value, data);
-          if (data === '\x1b[A' || data === '\x1b[B') {
-            shellCompletionSyncPending = true;
-          }
-          scheduleQuickHintUpdate(currentInputBuffer.value);
         }
-
-        forwardTerminalInput(data);
+        captureInputLinePrefix();
+        const previous = currentInputState.value;
+        currentInputState.value = updateTerminalInputState(previous, data);
+        if (isLocalSession.value && currentSession.value?.config?.local_profile === 'cmd'
+          && ['\u0001', '\u0005', '\u000b', '\u0015', '\u0017'].includes(data)) {
+          currentInputState.value = { ...previous, reliable: false };
+        }
+        if (bracketedPaste && /[\r\n]/.test(data)) {
+          const inserted = data.slice(6, -6).replace(/\r\n|\r/g, '\n');
+          const characters = Array.from(previous.text);
+          const text = characters.slice(0, previous.cursor).join('') + inserted + characters.slice(previous.cursor).join('');
+          currentInputState.value = { text, cursor: previous.cursor + Array.from(inserted).length, reliable: previous.reliable };
+        }
+        if (!currentInputState.value.reliable && inputLineAnchor) {
+          beginShellCompletionSync(previous.reliable ? previous : readCurrentTerminalInput());
+        } else if (shellCompletionSyncPending?.expected != null) {
+          shellCompletionSyncPending.expected = currentInputBuffer.value;
+        }
+        scheduleQuickHintUpdate(currentInputBuffer.value);
+        if (!await forwardTerminalInput(data)) {
+          currentInputState.value = previous;
+          cancelShellCompletionSync();
+          closeQuickHint();
+        }
       } catch (error) {
         console.error('Security interceptor fallback:', error);
         closeQuickHint();
         resetCurrentInputState();
-        forwardTerminalInput(data);
       }
     };
-    termDataDisposable = term.onData(data => processTerminalInput?.(data));
+    termDataDisposable = term.onData(data => {
+      if (!isSerialSession.value && isTerminalProtocolReport(data)) void sendData(data);
+      else if (isSerialSession.value) void processTerminalInput?.(data);
+      else void enqueueTerminalInput(() => processTerminalInput?.(data));
+    });
 
     // Handle resize
     termResizeDisposable = term.onResize(({ cols, rows }) => {
       if (cols < 2 || rows < 2) return; // Ignore invalid sizes
 
       sendResizeIfNeeded(cols, rows);
-
+      scheduleQuickHintPositionUpdate();
     });
 
     termCursorMoveDisposable = term.onCursorMove(() => {
       scheduleQuickHintPositionUpdate();
-      scheduleShellCompletionSync();
     });
 
     termScrollDisposable = term.onScroll(() => {
@@ -2689,24 +2973,12 @@ onMounted(async () => {
         recordSerialReceive(decoded, payload.length, rawBytes);
         if (!isSerialSession.value || serialReceiveVisible.value) {
           enqueueTerminalOutput(isSerialSession.value ? renderSerialReceive(rawBytes, decoded) : decoded);
-          if (!isSerialSession.value && shellCompletionSyncPending) {
-            scheduleShellCompletionSync();
-          }
-          if (!isSerialSession.value && currentInputBuffer.value.length >= 1) {
-            scheduleQuickHintUpdate(currentInputBuffer.value);
-          }
         }
       } else if (typeof payload === 'string') {
         const rawBytes = serialTextEncoder.encode(payload);
         recordSerialReceive(payload, rawBytes.length, rawBytes);
         if (!isSerialSession.value || serialReceiveVisible.value) {
           enqueueTerminalOutput(isSerialSession.value ? renderSerialReceive(rawBytes, payload) : payload);
-          if (!isSerialSession.value && shellCompletionSyncPending) {
-            scheduleShellCompletionSync();
-          }
-          if (!isSerialSession.value && currentInputBuffer.value.length >= 1) {
-            scheduleQuickHintUpdate(currentInputBuffer.value);
-          }
         }
       }
     };
@@ -2754,6 +3026,13 @@ onMounted(async () => {
       await detachBinaryOutput?.flush();
       await outputWriter?.idle();
       if (terminalDisposed || !term) return;
+      resetCurrentInputState();
+      closeQuickHint();
+      lastSubmittedLine?.marker.dispose();
+      lastSubmittedLine = null;
+      lastVerifiedHistoryLine?.dispose();
+      lastVerifiedHistoryLine = null;
+      for (const record of pendingHistoryRecords) finishHistoryRecord(record, false);
       term.write(`\r\n\x1b[31m${formatCloseReason(reason)}\x1b[0m\r\n`);
       term.write(`\x1b[33m按 Enter 键尝试${isLocalSession.value ? '重新启动' : '重连'}。\x1b[0m\r\n`);
       markSearchBufferChanged();
@@ -2995,8 +3274,12 @@ onUnmounted(() => {
   window.removeEventListener('mousedown', handleQuickHintPointerDown, true);
   window.removeEventListener('sync-input-changed', onSyncInputChanged);
 
-  cancelQuickHintDebounce();
   cancelShellCompletionSync();
+  resetCurrentInputState();
+  lastSubmittedLine?.marker.dispose();
+  lastVerifiedHistoryLine?.dispose();
+  disposeHistorySnapshot(pendingHistorySnapshot);
+  for (const record of pendingHistoryRecords) finishHistoryRecord(record, false);
   closeQuickHint();
   resetGestureX();
 
@@ -3191,10 +3474,10 @@ onUnmounted(() => {
     <Dialog :open="securityModalVisible" @update:open="(v) => { if (!v) handleSecurityCancel(); }">
       <DialogContent class="max-w-lg">
         <DialogHeader>
-          <DialogTitle>⚠️ 敏感命令二次确认</DialogTitle>
+          <DialogTitle>{{ blockedCommandUnverified ? '终端命令确认' : '⚠️ 敏感命令二次确认' }}</DialogTitle>
         </DialogHeader>
         <div class="px-6 pb-4 text-sm">
-          <p>系统检测到您正在尝试执行以下高危命令：</p>
+          <p>{{ blockedCommandUnverified ? '当前输入需要核对后才能继续执行。' : '系统检测到您正在尝试执行以下高危命令：' }}</p>
           <div
             style="background: hsl(var(--secondary)); padding: 12px; border-radius: 6px; font-family: var(--font-mono); color: var(--color-danger, #E45649); word-break: break-all; margin: 10px 0;">
             {{ blockedCommandContent }}
@@ -3204,7 +3487,7 @@ onUnmounted(() => {
           <div v-if="blockedCommandSeverity === 'critical'">
             <div v-if="!securityStore.hasPassword"
               style="margin-top: 16px; padding: 12px; background: hsl(var(--destructive)/0.15); border-radius: 4px; border: 1px solid hsl(var(--destructive));">
-              <p style="color: var(--app-text, #C8D2E1); margin-bottom: 8px;">⛔ 此命令已被标记为"严重"，必须验证应用密码才能执行。</p>
+              <p style="color: var(--app-text, #C8D2E1); margin-bottom: 8px;">{{ blockedCommandUnverified ? '当前包含高危命令规则，继续执行需要验证应用密码。' : '⛔ 此命令已被标记为严重，必须验证应用密码才能执行。' }}</p>
               <p style="color: var(--app-text-muted, #ABB2BF); margin-bottom: 8px; font-size: 12px">当前未设置应用密码。</p>
               <Button size="sm" @click="openSettings">前往设置密码</Button>
             </div>
@@ -3231,18 +3514,21 @@ onUnmounted(() => {
     </Dialog>
 
     <div v-if="quickHintVisible" ref="quickHintPanelRef" class="quick-hint-panel" :style="quickHintPanelStyle"
-      role="listbox" aria-label="快捷指令建议" :aria-expanded="quickHintVisible">
-      <div v-for="(item, index) in quickHintItems" :key="item.id || `${item.title || item.name}-${index}`" class="quick-hint-item"
+      :class="{ 'quick-hint-positioning': !quickHintPanelStyle.width }"
+      role="listbox" aria-label="快捷指令建议" :aria-expanded="quickHintVisible" :aria-busy="quickHintPending">
+      <div class="quick-hint-list">
+        <div v-for="(item, index) in quickHintItems" :key="item.id || `${item.title || item.name}-${index}`" class="quick-hint-item"
         :class="{ active: quickHintFocused && index === quickHintSelectedIndex }" role="option"
-        :aria-selected="quickHintFocused && index === quickHintSelectedIndex" :data-index="index" @mousedown.prevent
+        :aria-selected="quickHintFocused && index === quickHintSelectedIndex" :aria-disabled="quickHintPending" :data-index="index" @mousedown.prevent
         @click="handleQuickHintItemClick(index)">
-        <div v-if="item._source === 'history'" class="quick-hint-history-command">{{ item.command }}</div>
-        <div v-else class="quick-hint-main">
-          <div class="quick-hint-title">
-            <span class="quick-hint-trigger">{{ item.trigger }}</span>
-            {{ item.title || item.name || item.command }}
+          <div v-if="item._source === 'history'" class="quick-hint-history-command">{{ item.command }}</div>
+          <div v-else class="quick-hint-main">
+            <div class="quick-hint-title">
+              <span class="quick-hint-trigger">{{ item.trigger }}</span>
+              {{ item.title || item.name || item.command }}
+            </div>
+            <div class="quick-hint-command">{{ item.command }}</div>
           </div>
-          <div class="quick-hint-command">{{ item.command }}</div>
         </div>
       </div>
       <div class="quick-hint-guide" role="presentation">
@@ -3508,12 +3794,25 @@ onUnmounted(() => {
 
 .quick-hint-panel {
   position: absolute;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  max-height: 200px;
+  overflow: hidden;
   background: hsl(var(--popover));
   border: 1px solid hsl(var(--border));
   border-radius: 6px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
   z-index: var(--z-popover);
+}
+
+.quick-hint-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.quick-hint-positioning {
+  visibility: hidden;
 }
 
 .quick-hint-item {
@@ -3534,9 +3833,12 @@ onUnmounted(() => {
   background: hsl(var(--accent));
 }
 
+.quick-hint-item[aria-disabled="true"] {
+  cursor: default;
+}
+
 .quick-hint-guide {
-  position: sticky;
-  bottom: 0;
+  flex: 0 0 auto;
   padding: 4px 10px;
   background: hsl(var(--popover));
   color: hsl(var(--muted-foreground));
