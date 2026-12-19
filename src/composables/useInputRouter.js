@@ -4,7 +4,7 @@ import { useCommandKnowledgeStore } from '@/stores/commandKnowledge';
 import { useTransfersStore } from '@/stores/transfers';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { invokeCommand } from '../utils/ipc';
-import { matchSensitiveCommand, sanitizeCommandText } from '../utils/sensitiveCommand';
+import { findMatchedCommandInPayload, sanitizeCommandText } from '../utils/sensitiveCommand';
 import {
   LEGACY_SYNC_INPUT_GROUP_STORAGE_KEY,
   SYNC_INPUT_CHANNELS_STORAGE_KEY,
@@ -299,7 +299,7 @@ export function useInputRouter({ sshStore }) {
       });
     });
 
-  const shouldBlockSensitiveBroadcast = async (sourceSessionId, targets, payload) => {
+  const shouldBlockSensitiveBroadcast = async (sourceSessionId, targets, payload, executedCommand) => {
     if (!targets?.length) return false;
     const sessions = sshStore.sessions || [];
     const hasShellTarget = targets.some((targetId) => {
@@ -311,11 +311,12 @@ export function useInputRouter({ sshStore }) {
       return false;
     }
 
-    const executed = parseExecutedCommands(sourceSessionId, payload);
+    const parsed = parseExecutedCommands(sourceSessionId, payload);
+    const executed = typeof executedCommand === 'string' ? [executedCommand] : parsed;
     if (!executed.length) return false;
 
     for (const command of executed) {
-      const matched = matchSensitiveCommand(command, knowledgeSensitiveRules.value);
+      const matched = findMatchedCommandInPayload(command, knowledgeSensitiveRules.value);
       if (!matched) continue;
 
       const confirmed = await confirmSensitiveBroadcast(matched, targets.length);
@@ -508,7 +509,7 @@ export function useInputRouter({ sshStore }) {
     }
   };
 
-  const routeBroadcastInput = async (sourceSessionId, payload) => {
+  const routeBroadcastInput = async (sourceSessionId, payload, executedCommand) => {
     if (!sourceSessionId || !payload || typeof payload !== 'string') return { handled: false, sent: false };
     if (transferStore.isTerminalOwned(sourceSessionId)) return { handled: true, sent: false };
 
@@ -519,24 +520,44 @@ export function useInputRouter({ sshStore }) {
     const targets = (channel.connectedIds || []).filter((id) => (
       id !== sourceSessionId && !transferStore.isTerminalOwned(id)
     ));
-    const resolvedPayload = resolveBroadcastPayload(sourceSessionId, payload, normalizeSendMode(channel.sendMode));
+    const sendMode = normalizeSendMode(channel.sendMode);
+    const bufferedLine = linePayloadMap.get(sourceSessionId);
+    const bufferedCommand = inputBufferMap.get(sourceSessionId);
+    const restoreBuffers = () => {
+      if (resolveRoutingChannel(sourceSessionId)?.id !== channel.id || !canRouteSourceWithSync(sourceSessionId)) return;
+      if (sendMode === 'line') {
+        if (bufferedLine) linePayloadMap.set(sourceSessionId, bufferedLine);
+        else linePayloadMap.delete(sourceSessionId);
+      }
+      if (bufferedCommand) inputBufferMap.set(sourceSessionId, bufferedCommand);
+      else inputBufferMap.delete(sourceSessionId);
+    };
+    const resolvedPayload = resolveBroadcastPayload(sourceSessionId, payload, sendMode);
 
     if (!resolvedPayload) {
       const sent = await writeSourceInput(sourceSessionId, payload);
+      if (!sent) restoreBuffers();
       return { handled: true, sent };
     }
 
     const guardTargets = [sourceSessionId, ...targets];
-    const blocked = await shouldBlockSensitiveBroadcast(sourceSessionId, guardTargets, resolvedPayload);
+    const blocked = await shouldBlockSensitiveBroadcast(sourceSessionId, guardTargets, resolvedPayload, executedCommand);
     if (blocked) {
+      restoreBuffers();
       return { handled: true, sent: false };
     }
     // The sensitive-command confirmation can stay open while ZMODEM claims the
     // source terminal. Do not let that stale input reach the source or peers.
-    if (transferStore.isTerminalOwned(sourceSessionId)) return { handled: true, sent: false };
+    if (transferStore.isTerminalOwned(sourceSessionId)) {
+      restoreBuffers();
+      return { handled: true, sent: false };
+    }
 
     const sent = await writeSourceInput(sourceSessionId, payload);
-    if (!sent) return { handled: true, sent: false };
+    if (!sent) {
+      restoreBuffers();
+      return { handled: true, sent: false };
+    }
 
     if (!targets.length) {
       return { handled: true, sent: true };
@@ -550,6 +571,7 @@ export function useInputRouter({ sshStore }) {
   const onInputRoute = (event) => {
     const panelId = event?.detail?.panelId;
     const payload = event?.detail?.payload;
+    const executedCommand = event?.detail?.executedCommand;
     const respond = event?.detail?.respond;
 
     if (transferStore.isTerminalOwned(panelId)) {
@@ -566,12 +588,12 @@ export function useInputRouter({ sshStore }) {
       event.detail.handledByRouter = true;
     }
 
-    enqueueSourceRouteTask(panelId, () => routeBroadcastInput(panelId, payload))
+    enqueueSourceRouteTask(panelId, () => routeBroadcastInput(panelId, payload, executedCommand))
       .then((result) => {
         if (typeof respond === 'function') respond(result);
       })
       .catch(() => {
-        if (typeof respond === 'function') respond({ handled: false, sent: false });
+        if (typeof respond === 'function') respond({ handled: true, sent: false });
       });
   };
 

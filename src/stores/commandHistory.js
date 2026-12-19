@@ -1,10 +1,11 @@
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { invokeCommand } from '@/utils/ipc';
 import { loadPreference } from '@/utils/preferences';
 import {
-  findCommandHistoryMatches,
+  buildCommandHistoryIndex,
   isRecordableCommandHistory,
+  matchCommandHistoryIndex,
   normalizeCommandHistory,
   recordCommandHistoryEntry,
 } from '@/utils/terminalCommandHistory';
@@ -13,14 +14,15 @@ const LEGACY_HISTORY_STORAGE_KEY = 'cmd-history-v1';
 const DEFAULT_SCOPE_KEY = 'global';
 const DEFAULT_HISTORY_LIMIT = 1000;
 const DEFAULT_COMMAND_MAX_CHARS = 4096;
-const DEFAULT_TOTAL_MAX_CHARS = 1_000_000;
 
 export const useCommandHistoryStore = defineStore('commandHistory', () => {
   const entries = ref([]);
+  const index = computed(() => buildCommandHistoryIndex(entries.value));
   const loaded = ref(false);
   const loading = ref(false);
   const lastError = ref('');
   const enabled = ref(loadPreference('commandHistory').enabled !== false);
+  const revision = ref(0);
   let loadPromise = null;
   let mutationQueue = Promise.resolve();
 
@@ -33,16 +35,7 @@ export const useCommandHistoryStore = defineStore('commandHistory', () => {
   }
 
   function capEntries(nextEntries) {
-    const normalized = normalizeCommandHistory(nextEntries).slice(-DEFAULT_HISTORY_LIMIT);
-    let total = 0;
-    let start = normalized.length;
-    while (start > 0) {
-      const length = Array.from(normalized[start - 1].cmd || '').length;
-      if (total + length > DEFAULT_TOTAL_MAX_CHARS) break;
-      total += length;
-      start -= 1;
-    }
-    return normalized.slice(start);
+    return normalizeCommandHistory(nextEntries).slice(-DEFAULT_HISTORY_LIMIT);
   }
 
   function replaceEntry(savedEntry) {
@@ -77,7 +70,8 @@ export const useCommandHistoryStore = defineStore('commandHistory', () => {
       limit: DEFAULT_HISTORY_LIMIT,
     })
       .then((data) => {
-        entries.value = capEntries(Array.isArray(data) ? data : []);
+        entries.value = capEntries((Array.isArray(data) ? data : [])
+          .filter((entry) => isRecordableCommandHistory(entry?.cmd, DEFAULT_COMMAND_MAX_CHARS)));
         loaded.value = true;
         return entries.value;
       })
@@ -95,7 +89,7 @@ export const useCommandHistoryStore = defineStore('commandHistory', () => {
 
   function matches(query, { excludedCommands = [], limit = 10 } = {}) {
     if (!enabled.value) return [];
-    return findCommandHistoryMatches(entries.value, query, { excludedCommands, limit });
+    return matchCommandHistoryIndex(index.value, query, { excludedCommands, limit });
   }
 
   function record(command, context = {}) {
@@ -138,11 +132,14 @@ export const useCommandHistoryStore = defineStore('commandHistory', () => {
       await loadEntries();
       await invokeCommand('clear_command_history', { scopeKey: DEFAULT_SCOPE_KEY });
       entries.value = [];
+      revision.value++;
     });
   }
 
   function setEnabled(value) {
-    enabled.value = value !== false;
+    const next = value !== false;
+    if (enabled.value && !next) revision.value++;
+    enabled.value = next;
   }
 
   return {
@@ -151,6 +148,7 @@ export const useCommandHistoryStore = defineStore('commandHistory', () => {
     loading,
     lastError,
     enabled,
+    revision,
     loadEntries,
     matches,
     record,
