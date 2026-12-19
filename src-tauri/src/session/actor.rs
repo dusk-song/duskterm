@@ -57,8 +57,11 @@ pub fn spawn_session_actor(
                 } => {
                     runtime_state.lifecycle = LifecycleState::Starting;
                     runtime_state.terminal.attached = true;
+                    runtime_state.ssh_config = None;
 
                     let is_local = ssh::is_local_protocol(&config);
+                    let ssh_config = (config.protocol.as_deref().unwrap_or("ssh").trim().eq_ignore_ascii_case("ssh"))
+                        .then(|| config.clone());
                     let local_config = if is_local {
                         match local_terminal::resolve_local_config(&config) {
                             Ok(config) => Some(config),
@@ -97,6 +100,7 @@ pub fn spawn_session_actor(
                                 .unwrap()
                                 .insert(session_id.clone(), runtime.handle.clone());
                             runtime_state.ssh = Some(runtime);
+                            runtime_state.ssh_config = ssh_config;
                             runtime_state.local_config = local_config;
                             runtime_state.lifecycle = LifecycleState::Active;
                             Ok(session_id.clone())
@@ -246,6 +250,7 @@ pub fn spawn_session_actor(
                     let sftp_handle = runtime_state.sftp.take();
                     runtime_state.sftp = None;
                     let ssh_runtime = runtime_state.ssh.take();
+                    runtime_state.ssh_config = None;
                     runtime_state.local_config = None;
                     let child_runtimes = std::mem::take(&mut runtime_state.shell_channels);
                     for (_, mut runtime) in child_runtimes {
@@ -672,9 +677,22 @@ pub fn spawn_session_actor(
                 SessionMessage::StartTunnel {
                     app_handle,
                     tunnel_state,
-                    request,
+                    mut request,
                     respond_to,
                 } => {
+                    let ssh_config = if request.temporary == Some(true) {
+                        let Some(config) = runtime_state.ssh_config.clone() else {
+                            let _ = respond_to.send(Err("当前 SSH 会话不可用".to_string()));
+                            continue;
+                        };
+                        request.host = config.host.clone();
+                        request.port = config.port;
+                        request.username = config.username.clone();
+                        request.config_id = None;
+                        Some(config)
+                    } else {
+                        None
+                    };
                     let result = tunnel::start_tunnel_runtime(
                         app_handle,
                         &tunnel_state,
@@ -685,7 +703,7 @@ pub fn spawn_session_actor(
                             .map(|runtime| runtime.handle.shared_session.clone()),
                         runtime_state.security.pending_ssh_hostkey.clone(),
                         request,
-                        None,
+                        ssh_config,
                     )
                     .await;
                     let _ = respond_to.send(result);
@@ -701,15 +719,26 @@ pub fn spawn_session_actor(
                         app_handle,
                         &tunnel_state,
                         &mut runtime_state.tunnels,
-                        runtime_state
-                            .ssh
-                            .as_ref()
-                            .map(|runtime| runtime.handle.shared_session.clone()),
+                        None,
                         runtime_state.security.pending_ssh_hostkey.clone(),
                         &storage_state,
                         config_id,
                     )
                     .await;
+                    let _ = respond_to.send(result);
+                }
+                SessionMessage::CheckTunnelTarget {
+                    app_handle,
+                    tunnel_state,
+                    tunnel_id,
+                    respond_to,
+                } => {
+                    let result = tunnel::check_tunnel_target_runtime(
+                        app_handle,
+                        &tunnel_state,
+                        &runtime_state.tunnels,
+                        &tunnel_id,
+                    ).await;
                     let _ = respond_to.send(result);
                 }
                 SessionMessage::StopTunnel {

@@ -204,6 +204,7 @@ pub fn run() {
             tunnel::start_tunnel,
             tunnel::start_tunnel_from_config,
             tunnel::stop_tunnel,
+            tunnel::check_tunnel_target,
             tunnel::list_tunnels,
             tunnel::stop_all_tunnels,
             ssh::confirm_hostkey,

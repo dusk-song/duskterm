@@ -1567,10 +1567,12 @@ struct JumpHostConfig {
     connect_timeout: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct RemoteForwardTarget {
     pub target_host: String,
     pub target_port: u16,
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
+    pub on_target_result: Arc<dyn Fn(Result<(), String>) + Send + Sync>,
 }
 
 pub struct SharedTunnelSshConnection {
@@ -1872,20 +1874,19 @@ impl client::Handler for ClientHandler {
         reply.accept().await;
 
         tokio::spawn(async move {
-            match tokio::net::TcpStream::connect((target.target_host.as_str(), target.target_port))
-                .await
-            {
-                Ok(mut local_stream) => {
+            let mut shutdown = target.shutdown;
+            tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => {},
+                _ = async {
+                    let connection = tokio::net::TcpStream::connect((target.target_host.as_str(), target.target_port)).await;
+                    (target.on_target_result)(connection.as_ref().map(|_| ()).map_err(|error| error.to_string()));
                     let mut remote_stream = channel.into_stream();
-                    let _ =
-                        tokio::io::copy_bidirectional(&mut remote_stream, &mut local_stream).await;
+                    if let Ok(mut local_stream) = connection {
+                        let _ = tokio::io::copy_bidirectional(&mut remote_stream, &mut local_stream).await;
+                        let _ = local_stream.shutdown().await;
+                    }
                     let _ = remote_stream.shutdown().await;
-                    let _ = local_stream.shutdown().await;
-                }
-                Err(_) => {
-                    let mut remote_stream = channel.into_stream();
-                    let _ = remote_stream.shutdown().await;
-                }
+                } => {}
             }
         });
 

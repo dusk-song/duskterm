@@ -1,736 +1,359 @@
 <script setup>
 import '@/components/ui/dialog/management-dialog.css';
-import Button from '@/components/ui/button/Button.vue';
-import Checkbox from '@/components/ui/checkbox/Checkbox.vue';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { ArrowLeft, Copy, ExternalLink, FilePlus, Info, LoaderCircle, Pencil, Play, Plus, RefreshCw, Save, Square, Trash2, Activity, Terminal } from '@lucide/vue';
 import Dialog from '@/components/ui/dialog/Dialog.vue';
 import DialogContent from '@/components/ui/dialog/DialogContent.vue';
-import DialogFooter from '@/components/ui/dialog/DialogFooter.vue';
-import DialogDescription from '@/components/ui/dialog/DialogDescription.vue';
 import DialogHeader from '@/components/ui/dialog/DialogHeader.vue';
 import DialogTitle from '@/components/ui/dialog/DialogTitle.vue';
+import DialogDescription from '@/components/ui/dialog/DialogDescription.vue';
 import Input from '@/components/ui/input/Input.vue';
+import IconButton from '@/components/common/IconButton.vue';
 import { TooltipHint } from '@/components/ui/tooltip';
-import TunnelSessionTreeSelect from '@/components/tunnel/TunnelSessionTreeSelect.vue';
+import SettingsSelect from '@/components/settings/SettingsSelect.vue';
+import TunnelEditor from './TunnelEditor.vue';
+import TunnelRoute from './TunnelRoute.vue';
+import TunnelSessionTree from './TunnelSessionTree.vue';
+import { useSshStore } from '@/stores/ssh';
+import { useTunnelStore } from '@/stores/tunnels';
+import { useVirtualList } from '@/composables/useVirtualList';
 import { confirm } from '@/composables/useConfirm';
 import { toast } from '@/composables/useToast';
-import { Copy, MoreHorizontal, Plus, RefreshCw, Save as SaveIcon, Trash2 } from '@lucide/vue';
-import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-} from 'reka-ui';
-import { useSshStore } from '@/stores/ssh';
-import { invokeCommand } from '@/utils/ipc';
-import { notifyTunnelsChanged } from '@/utils/tunnelEvents';
+  formatAddress, isSshProfile, tunnelAccessAddress, tunnelAccessHost, tunnelHasError, tunnelModeLabel,
+  tunnelTargetAddress, tunnelTargetStatus, TUNNEL_STATUS_LABELS,
+} from '@/utils/tunnelPresentation';
 
-const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1'];
 const props = defineProps({
   visible: Boolean,
-  preferredSessionId: String,
+  preferredSessionId: { type: String, default: '' },
+  preferredRuntimeSessionId: { type: String, default: '' },
+  openMode: { type: String, default: '' },
 });
-
 const emit = defineEmits(['update:visible']);
-
-const dialogOpen = computed({
-  get: () => props.visible,
-  set: (open) => {
-    if (!open) closeModal();
-  },
-});
-
+const dialogOpen = computed({ get: () => props.visible, set: (value) => emit('update:visible', value) });
+const store = useTunnelStore();
 const sshStore = useSshStore();
+const view = ref('list');
+const search = ref('');
+const sessionFilter = ref('');
+const expandedGroups = ref(['ungrouped']);
+const statusFilter = ref('all');
+const selectedKey = ref('');
+const editorConfig = ref(null);
+const editorTemporary = ref(false);
+const listViewport = ref(null);
+let observer;
+let openId = 0;
 
-const loadingConfigs = ref(false);
-const loadingTunnels = ref(false);
-const saving = ref(false);
-const starting = ref(false);
-const stopping = ref(false);
-const tunnelConfigs = ref([]);
-const tunnels = ref([]);
-const selectedSessionId = ref('');
-const selectedConfigId = ref('');
+const savedSessions = computed(() => sshStore.savedSessions.filter(isSshProfile));
+const sessionById = computed(() => new Map(savedSessions.value.map((session) => [session.id, session])));
+const runtimeSession = computed(() => sshStore.getSession(props.preferredRuntimeSessionId));
+const statusOptions = [
+  { value: 'all', label: '全部状态' },
+  { value: 'running', label: '运行中' },
+  { value: 'failed', label: '异常' },
+  { value: 'stopped', label: '已停止' },
+];
 
-const draft = reactive(createEmptyDraft());
-
-let modalLoadId = 0;
-let configsRequestId = 0;
-let tunnelsRequestId = 0;
-
-function createEmptyDraft(sessionId = '') {
-  return {
-    id: '',
-    sessionId,
-    name: '',
-    mode: 'local',
-    listenHost: '127.0.0.1',
-    listenPort: 15432,
-    targetHost: '127.0.0.1',
-    targetPort: 5432,
-    serverAliveInterval: 0,
-    allowPublicBind: false,
-    createdAt: 0,
-    updatedAt: 0,
-  };
+function sessionName(rule) {
+  const profile = sessionById.value.get(rule.profileId);
+  return profile?.name || profile?.host || rule.sessionName || rule.host || '—';
 }
 
-function applyDraft(nextDraft = createEmptyDraft(selectedSessionId.value)) {
-  Object.assign(draft, createEmptyDraft(selectedSessionId.value), {
-    ...nextDraft,
-    sessionId: nextDraft.sessionId || selectedSessionId.value || '',
-    listenHost: nextDraft.listenHost || '127.0.0.1',
-    listenPort: Number(nextDraft.listenPort || 15432),
-    targetHost: nextDraft.targetHost || '127.0.0.1',
-    targetPort: Number(nextDraft.targetPort || 5432),
-    serverAliveInterval: Number(nextDraft.serverAliveInterval ?? 0),
-    allowPublicBind: !!nextDraft.allowPublicBind,
-    createdAt: Number(nextDraft.createdAt || 0),
-    updatedAt: Number(nextDraft.updatedAt || 0),
+function rank(rule) {
+  if (tunnelHasError(rule)) return 0;
+  return ['running', 'starting', 'stopping'].includes(rule.status) ? 1 : 2;
+}
+
+const filteredRows = computed(() => {
+  const terms = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return store.rows.filter((rule) => {
+    if (sessionFilter.value && rule.profileId !== sessionFilter.value) return false;
+    if (statusFilter.value === 'failed' && !tunnelHasError(rule)) return false;
+    if (statusFilter.value !== 'all' && statusFilter.value !== 'failed' && rule.status !== statusFilter.value) return false;
+    const profile = sessionById.value.get(rule.profileId);
+    const text = [
+      rule.name, sessionName(rule), profile?.host, profile?.group, rule.host,
+      tunnelModeLabel(rule.mode), formatAddress(rule.listenHost, rule.listenPort), tunnelTargetAddress(rule),
+    ].join(' ').toLowerCase();
+    return terms.every((term) => text.includes(term));
+  }).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, 'zh-CN'));
+});
+const errorCount = computed(() => store.rows.filter(tunnelHasError).length);
+const stoppingAllDisabled = computed(() => store.rows.some((rule) => store.isPending(rule.key) || rule.status === 'starting'));
+const selected = computed(() => store.rows.find((rule) => rule.key === selectedKey.value));
+const { rowHeight, scrollTop, totalHeight, visibleItems, translateY, onScroll, resetScroll, setViewportHeight } =
+  useVirtualList({ items: filteredRows, rowHeight: 52, overscan: 5 });
+
+function syncListViewport() {
+  observer?.disconnect();
+  if (!listViewport.value) return;
+  const element = listViewport.value;
+  observer = new ResizeObserver(() => setViewportHeight(element.clientHeight - 32));
+  observer.observe(element);
+  setViewportHeight(element.clientHeight - 32);
+  element.scrollTop = scrollTop.value;
+}
+watch(listViewport, syncListViewport, { flush: 'post' });
+watch([search, sessionFilter, statusFilter], () => {
+  resetScroll();
+  if (listViewport.value) listViewport.value.scrollTop = 0;
+});
+watch(selected, (rule) => {
+  if (!rule && view.value === 'detail') view.value = 'list';
+});
+
+async function refresh() {
+  try { await store.refresh(); }
+  catch (error) { toast.error(`读取隧道失败：${error?.message || error}`); }
+}
+
+watch(() => props.visible, async (visible) => {
+  const id = ++openId;
+  if (!visible) return;
+  view.value = 'list';
+  if (props.preferredSessionId) {
+    sessionFilter.value = props.preferredSessionId;
+    search.value = '';
+    statusFilter.value = 'all';
+  } else sessionFilter.value = '';
+  await Promise.all([sshStore.loadSavedSessions({ ifNeeded: true }), refresh()]);
+  if (id !== openId || !props.visible) return;
+  if (sessionFilter.value && !sessionById.value.has(sessionFilter.value)) sessionFilter.value = '';
+  if (props.openMode === 'temporary') openEditor(null, true);
+}, { immediate: true });
+
+onUnmounted(() => {
+  observer?.disconnect();
+  openId += 1;
+});
+
+function openEditor(config = null, temporary = false) {
+  editorConfig.value = config;
+  editorTemporary.value = temporary;
+  view.value = 'editor';
+}
+
+function duplicate(rule) {
+  const source = rule.config || rule;
+  openEditor({
+    ...source,
+    id: '',
+    sessionId: rule.profileId || '',
+    listenPort: source.requestedListenPort ?? source.listenPort,
+    name: rule.temporary ? source.name : `${source.name} 副本`,
+    createdAt: 0,
+    updatedAt: 0,
   });
 }
 
-const savedSessions = computed(() =>
-  (sshStore.savedSessions || []).filter((session) => {
-    const protocol = String(session.protocol || 'ssh').toLowerCase();
-    return protocol === 'ssh';
-  }),
-);
-
-const currentConfigTunnels = computed(() =>
-  tunnels.value.filter((item) => item.configId === selectedConfigId.value),
-);
-
-const currentTunnel = computed(() => currentConfigTunnels.value[0] || null);
-const operationPending = computed(() => saving.value || starting.value || stopping.value);
-
-const runningConfigIds = computed(() => {
-  const ids = new Set();
-  for (const item of tunnels.value) {
-    if (item?.configId) ids.add(item.configId);
-  }
-  return ids;
-});
-
-const requiresTarget = computed(() => draft.mode === 'local' || draft.mode === 'remote');
-
-const listenHostLabel = computed(() => {
-  if (draft.mode === 'remote') return '远程监听地址';
-  if (draft.mode === 'dynamic') return '本地 SOCKS5 地址';
-  return '本地监听地址';
-});
-
-const listenPortLabel = computed(() => {
-  if (draft.mode === 'remote') return '远程端口';
-  if (draft.mode === 'dynamic') return 'SOCKS5 端口';
-  return '本地端口';
-});
-
-const targetHostLabel = computed(() => draft.mode === 'remote' ? '本地目标主机' : '远程目标主机');
-
-const isPublicBindHost = computed(() => {
-  const host = String(draft.listenHost || '').trim().toLowerCase();
-  return host && !LOOPBACK_HOSTS.includes(host);
-});
-
-const usesPrivilegedListenPort = computed(() => Number(draft.listenPort) > 0 && Number(draft.listenPort) < 1024);
-const usesPrivilegedTargetPort = computed(() =>
-  requiresTarget.value && Number(draft.targetPort) > 0 && Number(draft.targetPort) < 1024,
-);
-
-function isConfigRunning(configId) {
-  return runningConfigIds.value.has(configId);
+function showDetails(rule) {
+  selectedKey.value = rule.key;
+  view.value = 'detail';
 }
 
-function cancelModalWork() {
-  modalLoadId += 1;
-  configsRequestId += 1;
-  tunnelsRequestId += 1;
-  loadingConfigs.value = false;
-  loadingTunnels.value = false;
+async function returnToList() {
+  view.value = 'list';
+  await nextTick();
+  syncListViewport();
 }
 
-function closeModal() {
-  cancelModalWork();
-  emit('update:visible', false);
+function onEditorComplete(key) {
+  selectedKey.value = key;
+  view.value = 'detail';
 }
 
-function hydrateFromConfig(config) {
-  selectedConfigId.value = config?.id || '';
-  if (config?.sessionId) {
-    selectedSessionId.value = config.sessionId;
-  }
-  applyDraft(config || createEmptyDraft(selectedSessionId.value));
+function canOpenWeb(rule) {
+  return rule.status === 'running' && rule.mode === 'local' && ['http', 'https'].includes(rule.accessScheme);
 }
 
-function buildConfigLabel(config) {
-  if (config?.name) return config.name;
-  const mode = String(config?.mode || 'local').toUpperCase();
-  const listen = `${config?.listenHost || '127.0.0.1'}:${config?.listenPort || ''}`;
-  return `${listen} [${mode}]`;
-}
-
-function normalizePayload() {
-  return {
-    id: draft.id || selectedConfigId.value || '',
-    sessionId: selectedSessionId.value,
-    name: String(draft.name || '').trim(),
-    mode: String(draft.mode || 'local'),
-    listenHost: String(draft.listenHost || '').trim() || '127.0.0.1',
-    listenPort: Number(draft.listenPort),
-    targetHost: requiresTarget.value ? String(draft.targetHost || '').trim() : null,
-    targetPort: requiresTarget.value ? Number(draft.targetPort) : null,
-    serverAliveInterval: Number(draft.serverAliveInterval ?? 0),
-    allowPublicBind: !!draft.allowPublicBind,
-    createdAt: Number(draft.createdAt || 0),
-    updatedAt: Number(draft.updatedAt || 0),
-  };
-}
-
-function validateDraft() {
-  if (!selectedSessionId.value) {
-    toast.warning('请先选择要维护隧道配置的会话。');
-    return false;
-  }
-
-  const payload = normalizePayload();
-  if (!payload.listenPort || payload.listenPort < 1 || payload.listenPort > 65535) {
-    toast.warning('监听端口必须在 1-65535 之间。');
-    return false;
-  }
-
-  if (payload.serverAliveInterval !== 0 && (payload.serverAliveInterval < 10 || payload.serverAliveInterval > 120)) {
-    toast.warning('保活间隔必须为 0（禁用）或 10-120 秒。');
-    return false;
-  }
-
-  if (requiresTarget.value) {
-    if (!payload.targetHost) {
-      toast.warning('本地转发和远程转发需要填写目标主机。');
-      return false;
-    }
-    if (!payload.targetPort || payload.targetPort < 1 || payload.targetPort > 65535) {
-      toast.warning('目标端口必须在 1-65535 之间。');
-      return false;
-    }
-  }
-
-  return true;
-}
-
-async function fetchTunnels({ silent = false } = {}) {
-  const requestId = ++tunnelsRequestId;
-  loadingTunnels.value = true;
+async function operate(operation, successMessage) {
   try {
-    const nextTunnels = await invokeCommand('list_tunnels');
-    if (requestId === tunnelsRequestId) {
-      tunnels.value = nextTunnels;
-    }
+    const result = await operation();
+    if (successMessage && result !== null) toast.success(successMessage);
   } catch (error) {
-    if (requestId === tunnelsRequestId && !silent) {
-      toast.error(`读取隧道列表失败: ${error}`);
-    }
-  } finally {
-    if (requestId === tunnelsRequestId) {
-      loadingTunnels.value = false;
-    }
+    toast.error(String(error?.message || error));
   }
 }
 
-async function loadConfigs(preferredConfigId = '') {
-  const requestId = ++configsRequestId;
-  loadingConfigs.value = true;
-  let nextConfigs = [];
-  try {
-    nextConfigs = await invokeCommand('list_tunnel_configs');
-  } catch (error) {
-    if (requestId === configsRequestId) {
-      toast.error(`读取隧道配置失败: ${error}`);
-    }
-  } finally {
-    if (requestId === configsRequestId) {
-      loadingConfigs.value = false;
-    }
-  }
-
-  if (requestId !== configsRequestId) return;
-  tunnelConfigs.value = nextConfigs;
-
-  const nextConfig =
-    tunnelConfigs.value.find((item) => item.id === preferredConfigId)
-    || tunnelConfigs.value.find((item) => item.id === selectedConfigId.value)
-    || tunnelConfigs.value.find((item) => item.sessionId === selectedSessionId.value)
-    || tunnelConfigs.value[0]
-    || null;
-
-  if (nextConfig) {
-    hydrateFromConfig(nextConfig);
-  } else {
-    selectedConfigId.value = '';
-    applyDraft(createEmptyDraft(selectedSessionId.value));
-  }
-}
-
-function ensureSelectedSession() {
-  if (!savedSessions.value.length) {
-    selectedSessionId.value = '';
-    selectedConfigId.value = '';
-    applyDraft(createEmptyDraft());
-    return;
-  }
-
-  const preferred = props.preferredSessionId && savedSessions.value.some((item) => item.id === props.preferredSessionId)
-    ? props.preferredSessionId
-    : '';
-  const current = selectedSessionId.value && savedSessions.value.some((item) => item.id === selectedSessionId.value)
-    ? selectedSessionId.value
-    : '';
-  const nextSessionId = preferred || current || savedSessions.value[0].id;
-
-  selectedSessionId.value = nextSessionId;
-  applyDraft({ ...draft, sessionId: nextSessionId });
-}
-
-function createNewConfig() {
-  selectedConfigId.value = '';
-  const nextSessionId = selectedSessionId.value || savedSessions.value[0]?.id || '';
-  selectedSessionId.value = nextSessionId;
-  applyDraft(createEmptyDraft(nextSessionId));
-}
-
-async function saveCurrentConfig({ silent = false } = {}) {
-  if (saving.value) return null;
-  if (!validateDraft()) return null;
-
-  saving.value = true;
-  try {
-    const saved = await invokeCommand('save_tunnel_config', {
-      config: normalizePayload(),
-    });
-    notifyTunnelsChanged();
-    await loadConfigs(saved.id);
-    if (!silent) {
-      toast.success('隧道配置已保存');
-    }
-    return saved;
-  } catch (error) {
-    toast.error(`保存隧道配置失败: ${error}`);
-    return null;
-  } finally {
-    saving.value = false;
-  }
-}
-
-async function duplicateConfig(config = null) {
-  const configId = config?.id || selectedConfigId.value;
-  if (!configId) {
-    toast.info('请先选择一个已保存的隧道配置。');
-    return;
-  }
-
-  try {
-    const duplicated = await invokeCommand('duplicate_tunnel_config', { id: configId });
-    notifyTunnelsChanged();
-    await loadConfigs(duplicated.id);
-    toast.success('隧道配置已复制');
-  } catch (error) {
-    toast.error(`复制隧道配置失败: ${error}`);
-  }
-}
-
-async function deleteConfig(config = null) {
-  if (stopping.value) return;
-  const configId = config?.id || selectedConfigId.value;
-  if (!configId) {
-    toast.info('当前没有可删除的已保存配置。');
-    return;
-  }
-
-  const targetConfig = config || tunnelConfigs.value.find((item) => item.id === configId) || null;
-  const runningTunnels = tunnels.value.filter((item) => item.configId === configId);
-  const configName = buildConfigLabel(targetConfig);
-
+async function remove(rule) {
+  if (!rule.configId || store.isPending(rule.key)) return;
   try {
     await confirm({
       title: '删除隧道配置',
-      content: runningTunnels.length
-        ? `“${configName}”正在运行。删除前将先停止关联隧道，此操作无法撤销。`
-        : `确定删除“${configName}”吗？此操作无法撤销。`,
-      okText: runningTunnels.length ? '停止并删除' : '删除',
+      content: rule.runtimeId ? `“${rule.name}”正在运行，删除前将停止隧道。` : `确定删除“${rule.name}”吗？`,
+      okText: rule.runtimeId ? '停止并删除' : '删除',
       cancelText: '取消',
       danger: true,
     });
-  } catch {
-    return;
-  }
+  } catch { return; }
+  await operate(() => store.deleteRule(rule), '隧道规则已删除');
+}
 
-  const stopsRunningTunnels = runningTunnels.length > 0;
-  if (stopsRunningTunnels) stopping.value = true;
+async function stopAll() {
   try {
-    if (runningTunnels.length) {
-      await Promise.all(runningTunnels.map((item) => invokeCommand('stop_tunnel', { id: item.id })));
-    }
-    await invokeCommand('delete_tunnel_config', { id: configId });
-    notifyTunnelsChanged();
-    if (selectedConfigId.value === configId) selectedConfigId.value = '';
-    toast.success('隧道配置已删除');
-    await Promise.all([fetchTunnels(), loadConfigs()]);
-  } catch (error) {
-    toast.error(`删除隧道配置失败: ${error}`);
-  } finally {
-    if (stopsRunningTunnels) stopping.value = false;
-  }
+    await confirm({ title: '停止全部隧道', content: '确定停止所有正在运行的隧道吗？', okText: '停止全部', danger: true });
+  } catch { return; }
+  await operate(() => store.stopAll(), '全部隧道已停止');
 }
 
-async function startCurrentTunnel() {
-  if (starting.value || saving.value) return;
-  if (!validateDraft()) return;
-
-  starting.value = true;
-  try {
-    const payload = normalizePayload();
-    const highRiskReasons = [];
-    if (isPublicBindHost.value && !payload.allowPublicBind) {
-      toast.warning('公网监听需要先显式启用“允许公网监听”。');
-      return;
-    }
-    if (isPublicBindHost.value) highRiskReasons.push(`监听地址 ${payload.listenHost} 会暴露到非本机网络`);
-    if (usesPrivilegedListenPort.value) highRiskReasons.push(`监听端口 ${payload.listenPort} 属于系统保留端口`);
-    if (usesPrivilegedTargetPort.value) highRiskReasons.push(`目标端口 ${payload.targetPort} 属于系统保留端口`);
-    if (payload.mode === 'remote') highRiskReasons.push('远程转发会直接影响目标服务器的暴露面');
-
-    if (highRiskReasons.length > 0) {
-      try {
-        await confirm({
-          title: '确认高风险隧道配置',
-          content: `检测到以下风险：${highRiskReasons.join('；')}。确认后继续启动。`,
-          okText: '继续启动',
-          cancelText: '取消',
-          danger: true,
-        });
-      } catch {
-        return;
-      }
-    }
-
-    const saved = await saveCurrentConfig({ silent: true });
-    if (!saved) return;
-
-    await invokeCommand('start_tunnel_from_config', { configId: saved.id });
-    notifyTunnelsChanged();
-    toast.success('隧道已启动');
-    await Promise.all([fetchTunnels(), loadConfigs(saved.id)]);
-  } catch (error) {
-    toast.error(`启动隧道失败: ${error}`);
-  } finally {
-    starting.value = false;
-  }
+async function copyForwardInfo(rule) {
+  await navigator.clipboard.writeText(rule.commandPreview);
+  toast.success('转发信息已复制');
 }
-
-async function stopConfigTunnels(configId = selectedConfigId.value) {
-  if (stopping.value) return;
-  const configTunnels = tunnels.value.filter((item) => item.configId === configId);
-  if (!configTunnels.length) {
-    toast.info('当前配置没有正在运行的隧道。');
-    return;
-  }
-
-  stopping.value = true;
-  try {
-    await Promise.all(configTunnels.map((item) => invokeCommand('stop_tunnel', { id: item.id })));
-    notifyTunnelsChanged();
-    toast.success('当前配置关联的隧道已停止');
-    await fetchTunnels();
-  } catch (error) {
-    toast.error(`停止当前配置隧道失败: ${error}`);
-  } finally {
-    stopping.value = false;
-  }
-}
-
-async function stopAllTunnels() {
-  if (stopping.value || !tunnels.value.length) return;
-  stopping.value = true;
-  try {
-    await invokeCommand('stop_all_tunnels');
-    notifyTunnelsChanged();
-    toast.success('全部隧道已停止');
-    await fetchTunnels();
-  } catch (error) {
-    toast.error(`停止全部隧道失败: ${error}`);
-  } finally {
-    stopping.value = false;
-  }
-}
-
-async function copyToClipboard(text, label = '内容') {
-  try {
-    await navigator.clipboard.writeText(String(text || ''));
-    toast.success(`${label}已复制`);
-  } catch {
-    toast.error(`复制${label}失败`);
-  }
-}
-
-function copyProxyAddress(record) {
-  if (!record) return;
-  copyToClipboard(`${record.listenHost}:${record.listenPort}`, '代理地址');
-}
-
-function copyCommandPreview(record) {
-  if (!record?.commandPreview) return;
-  copyToClipboard(record.commandPreview, '隧道命令');
-}
-
-async function openModal() {
-  const loadId = ++modalLoadId;
-
-  await sshStore.loadSavedSessions();
-  if (!props.visible || loadId !== modalLoadId) return;
-
-  if (
-    props.preferredSessionId
-    && props.preferredSessionId !== selectedSessionId.value
-    && savedSessions.value.some((item) => item.id === props.preferredSessionId)
-  ) {
-    selectedConfigId.value = '';
-  }
-  ensureSelectedSession();
-  await Promise.all([loadConfigs(), fetchTunnels({ silent: true })]);
-}
-
-watch(
-  () => props.visible,
-  async (visible) => {
-    if (visible) {
-      await openModal();
-    } else {
-      cancelModalWork();
-    }
-  },
-);
-
-watch(selectedSessionId, (nextSessionId) => {
-  draft.sessionId = nextSessionId || '';
-});
-
-watch(
-  () => props.preferredSessionId,
-  (nextSessionId) => {
-    if (
-      !props.visible
-      || selectedConfigId.value
-      || !nextSessionId
-      || !savedSessions.value.some((item) => item.id === nextSessionId)
-    ) return;
-    selectedSessionId.value = nextSessionId;
-  },
-);
-
-watch(
-  () => draft.mode,
-  (mode) => {
-    if (mode === 'dynamic') {
-      draft.targetHost = '';
-      draft.targetPort = 0;
-      return;
-    }
-
-    if (!draft.targetHost) draft.targetHost = '127.0.0.1';
-    if (!draft.targetPort) draft.targetPort = 5432;
-  },
-);
-
-onUnmounted(() => {
-  cancelModalWork();
-});
 </script>
 
 <template>
   <Dialog v-model:open="dialogOpen" modal>
-    <DialogContent showCloseButton draggable class="management-dialog tunnel-dialog">
+    <DialogContent showCloseButton draggable class="management-dialog tunnel-dialog tunnel-manager">
       <DialogHeader>
         <DialogTitle>隧道管理</DialogTitle>
-        <DialogDescription class="sr-only">管理 SSH 隧道配置、转发方式与运行状态</DialogDescription>
+        <DialogDescription class="sr-only">管理 SSH 隧道规则与运行状态</DialogDescription>
       </DialogHeader>
 
-      <div class="tunnel-toolbar">
-        <div class="tunnel-status" :class="{ 'is-running': tunnels.length > 0 }">
-          <span class="tunnel-status-dot" />
-          <span>{{ loadingTunnels ? '正在刷新...' : (tunnels.length + ' 个隧道运行中') }}</span>
-        </div>
-        <div class="tunnel-toolbar-actions">
-          <Button v-if="tunnels.length" class="tunnel-stop-all" variant="destructive" :disabled="operationPending" @click="stopAllTunnels">停止全部</Button>
-          <TooltipHint text="刷新状态">
-            <Button size="icon" variant="ghost" aria-label="刷新状态" :disabled="loadingTunnels" @click="fetchTunnels()"><RefreshCw /></Button>
-          </TooltipHint>
-          <Button variant="secondary" :disabled="operationPending" @click="createNewConfig"><Plus />新建配置</Button>
-          <Button variant="secondary" :disabled="!selectedSessionId || operationPending" @click="saveCurrentConfig()"><SaveIcon />保存配置</Button>
-        </div>
-      </div>
-
-      <div class="tunnel-layout">
-        <aside class="tunnel-sidebar" aria-label="已保存配置">
-          <div class="management-caption tunnel-sidebar-label">已保存配置</div>
-          <div class="tunnel-config-list">
-            <div v-if="loadingConfigs" class="management-empty">正在读取隧道配置...</div>
-            <div v-else-if="tunnelConfigs.length === 0" class="management-empty">还没有已保存的隧道配置</div>
-            <div v-else class="tunnel-config-rows">
-              <div v-for="config in tunnelConfigs" :key="config.id" class="tunnel-config-item"
-                :class="{ 'is-selected': selectedConfigId === config.id }">
-                <button type="button" class="tunnel-config-select" :disabled="operationPending"
-                  :aria-pressed="selectedConfigId === config.id" @click="hydrateFromConfig(config)">
-                  <span class="tunnel-status-dot" :class="{ 'is-running': isConfigRunning(config.id) }" />
-                  <span class="tunnel-config-name" :title="buildConfigLabel(config)">{{ buildConfigLabel(config) }}</span>
-                </button>
-                <DropdownMenuRoot>
-                  <DropdownMenuTrigger as-child>
-                    <Button size="icon" variant="ghost" :disabled="operationPending"
-                      :aria-label="buildConfigLabel(config) + '更多操作'"><MoreHorizontal /></Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuPortal>
-                    <DropdownMenuContent side="bottom" align="end" :side-offset="4" :collision-padding="16"
-                      class="management-dialog-options z-[var(--z-select)] min-w-[108px] rounded-[10px] border border-[var(--app-border-dark)] bg-popover p-1 text-popover-foreground shadow-[var(--niri-shadow-dialog)] outline-none">
-                      <DropdownMenuItem class="flex cursor-default select-none items-center gap-2 rounded-md px-3 outline-none focus:bg-accent focus:text-accent-foreground" @select="duplicateConfig(config)">
-                        <Copy class="size-4" />复制
-                      </DropdownMenuItem>
-                      <DropdownMenuItem class="flex cursor-default select-none items-center gap-2 rounded-md px-3 text-destructive outline-none focus:bg-destructive/10" @select="deleteConfig(config)">
-                        <Trash2 class="size-4" />删除
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenuPortal>
-                </DropdownMenuRoot>
-              </div>
-            </div>
-          </div>
-        </aside>
-
-        <div class="tunnel-form">
-          <section class="tunnel-form-section">
-            <div class="management-section-head">
-              <h3 class="management-section-title">基本配置</h3>
-              <span class="tunnel-status" :class="{ 'is-running': currentConfigTunnels.length > 0 }">
-                <span class="tunnel-status-dot" />
-                {{ currentConfigTunnels.length ? ('运行中' + (currentConfigTunnels.length > 1 ? ' ' + currentConfigTunnels.length : '')) : (selectedConfigId ? '已停止' : '新配置') }}
+      <template v-if="view === 'list'">
+        <div class="tunnel-list-layout">
+          <aside class="tunnel-session-sidebar" aria-label="按 SSH 会话筛选">
+            <div class="tunnel-session-heading"><strong>会话</strong></div>
+            <TunnelSessionTree v-model="sessionFilter" v-model:expanded-groups="expandedGroups"
+              :sessions="savedSessions" :group-order="sshStore.groupOrder" :group-prefs="sshStore.groupPrefs" allow-all />
+          </aside>
+          <section class="tunnel-list-main" aria-label="隧道规则">
+            <div class="tunnel-toolbar">
+              <span class="management-caption">
+                {{ store.runningCount }} 个运行中<span v-if="errorCount" class="tunnel-error"> · {{ errorCount }} 个异常</span>
               </span>
-            </div>
-            <div class="tunnel-basic-fields">
-              <div class="management-field">
-                <label for="tunnel-session" class="management-label">所属会话</label>
-                <TunnelSessionTreeSelect id="tunnel-session" v-model="selectedSessionId"
-                  :sessions="savedSessions" :group-order="sshStore.groupOrder" :disabled="!!selectedConfigId" />
+              <div class="tunnel-actions">
+                <IconButton v-if="store.runningCount" :icon="Square" size="sm" aria-label="停止全部隧道" :disabled="stoppingAllDisabled" :action="stopAll" tone="danger" />
+                <IconButton :icon="RefreshCw" size="sm" aria-label="刷新状态" :disabled="store.loading" :action="refresh" />
+                <IconButton :icon="Plus" size="sm" aria-label="新建隧道" :action="() => openEditor()" />
               </div>
-              <label class="management-field">
-                <span class="management-label">名称</span>
-                <Input v-model="draft.name" placeholder="如：postgres-dev" />
-              </label>
             </div>
-          </section>
 
-          <section class="tunnel-form-section">
-            <h3 id="tunnel-mode-label" class="management-section-title">转发类型</h3>
-            <div class="management-segmented" role="group" aria-labelledby="tunnel-mode-label">
-              <Button v-for="mode in [
-                { value: 'local', label: '本地转发' },
-                { value: 'remote', label: '远程转发' },
-                { value: 'dynamic', label: '动态代理' },
-              ]" :key="mode.value" type="button" variant="ghost" :aria-pressed="draft.mode === mode.value" @click="draft.mode = mode.value">
-                {{ mode.label }}
-              </Button>
+            <div class="tunnel-filters">
+              <Input v-model="search" placeholder="搜索名称、主机、地址或端口" aria-label="搜索隧道" />
+              <SettingsSelect v-model="statusFilter" :options="statusOptions" aria-label="按状态筛选" />
             </div>
-          </section>
 
-          <section class="tunnel-form-section">
-            <h3 class="management-section-title">连接配置</h3>
-            <div class="tunnel-connection-fields">
-              <label class="management-field">
-                <span class="management-label">{{ listenHostLabel }}</span>
-                <Input v-model="draft.listenHost" placeholder="127.0.0.1" class="font-mono" />
-              </label>
-              <label class="management-field">
-                <span class="management-label">{{ listenPortLabel }}</span>
-                <Input v-model.number="draft.listenPort" type="text" inputmode="numeric" autocomplete="off" class="font-mono" />
-              </label>
-              <template v-if="requiresTarget">
-                <label class="management-field">
-                  <span class="management-label">{{ targetHostLabel }}</span>
-                  <Input v-model="draft.targetHost" placeholder="127.0.0.1" class="font-mono" />
-                </label>
-                <label class="management-field">
-                  <span class="management-label">目标端口</span>
-                  <Input v-model.number="draft.targetPort" type="text" inputmode="numeric" autocomplete="off" class="font-mono" />
-                </label>
-              </template>
+            <div ref="listViewport" class="tunnel-list-viewport" @scroll="onScroll">
+              <div class="tunnel-row tunnel-list-head" aria-hidden="true">
+                <span>名称</span><span>访问地址</span><span>经由 / 目标</span><span>状态</span><span>操作</span>
+              </div>
+              <div v-if="filteredRows.length" class="tunnel-list-spacer" :style="{ height: totalHeight + 'px' }">
+                <div class="tunnel-list-body" :style="{ transform: 'translateY(' + translateY + 'px)' }">
+                  <div v-for="rule in visibleItems" :key="rule.key" class="tunnel-row" :style="{height: rowHeight + 'px'}">
+                    <div class="tunnel-cell">
+                      <TooltipHint :text="rule.name"><strong class="tunnel-ellipsis">{{ rule.name }}</strong></TooltipHint>
+                      <span class="tunnel-secondary">{{ tunnelModeLabel(rule.mode) }} · {{ rule.temporary ? '临时转发' : '独立规则' }}</span>
+                    </div>
+                    <div class="tunnel-cell">
+                      <TooltipHint :text="tunnelAccessAddress(rule)"><span class="tunnel-ellipsis font-mono">{{ formatAddress(tunnelAccessHost(rule.listenHost), rule.listenPort) }}</span></TooltipHint>
+                      <span class="tunnel-secondary">{{ rule.mode === 'remote' ? 'SSH 主机侧' : '本机' }}{{ rule.mode === 'dynamic' ? ' · SOCKS5' : rule.accessScheme ? ' · ' + rule.accessScheme.toUpperCase() : '' }}</span>
+                    </div>
+                    <div class="tunnel-cell">
+                      <TooltipHint :text="sessionName(rule)"><span class="tunnel-ellipsis">{{ sessionName(rule) }}</span></TooltipHint>
+                      <TooltipHint :text="tunnelTargetAddress(rule)"><span class="tunnel-secondary tunnel-ellipsis font-mono">{{ tunnelTargetAddress(rule) }}</span></TooltipHint>
+                    </div>
+                    <div class="tunnel-cell">
+                      <span :class="{ 'tunnel-running': rule.status === 'running', 'tunnel-error': rule.status === 'failed' }">{{ TUNNEL_STATUS_LABELS[rule.status] || rule.status }}</span>
+                      <TooltipHint :text="rule.error || rule.targetError || tunnelTargetStatus(rule)">
+                        <span class="tunnel-secondary tunnel-ellipsis" :class="{ 'tunnel-error': tunnelHasError(rule) }">{{ rule.error || tunnelTargetStatus(rule) }}</span>
+                      </TooltipHint>
+                    </div>
+                    <div class="tunnel-actions">
+                      <IconButton v-if="rule.status === 'running'" :icon="Copy" size="sm" aria-label="复制访问地址" :action="() => operate(() => store.copyAddress(rule))" />
+                      <IconButton v-if="canOpenWeb(rule)" :icon="ExternalLink" size="sm" aria-label="打开网页" :action="() => operate(() => store.openWeb(rule))" />
+                      <IconButton v-if="store.isPending(rule.key) || rule.status === 'starting'" :icon="LoaderCircle" size="sm" aria-label="正在处理" disabled />
+                      <IconButton v-else-if="rule.status === 'running'" :icon="Square" size="sm" aria-label="停止隧道" :action="() => operate(() => store.stopRule(rule), '隧道已停止')" />
+                      <IconButton v-else-if="rule.config" :icon="Play" size="sm" aria-label="启动隧道" :action="() => operate(() => store.startSaved(rule.config), '隧道已启动')" />
+                      <IconButton v-if="rule.config && !rule.runtimeId" :icon="Pencil" size="sm" aria-label="编辑规则" :disabled="store.isPending(rule.key)" :action="() => openEditor(rule.config)" />
+                      <IconButton :icon="Info" size="sm" aria-label="隧道详情" :action="() => showDetails(rule)" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <p v-else class="management-empty">{{ store.loading ? '正在读取隧道…' : '没有符合条件的隧道规则' }}</p>
             </div>
+            <div class="tunnel-count management-caption">{{ filteredRows.length }} 条规则</div>
           </section>
-
-          <details class="tunnel-advanced">
-            <summary>高级选项</summary>
-            <div class="tunnel-advanced-fields">
-              <label class="management-field">
-                <span class="management-label">保活间隔（秒）</span>
-                <Input v-model.number="draft.serverAliveInterval" type="text" inputmode="numeric" autocomplete="off" class="font-mono" />
-              </label>
-              <label class="tunnel-public-bind">
-                <Checkbox :model-value="draft.allowPublicBind" @update:model-value="(value) => { draft.allowPublicBind = !!value; }" />
-                <span>允许公网监听（高风险）</span>
-              </label>
-            </div>
-          </details>
         </div>
-      </div>
+      </template>
 
-      <DialogFooter class="management-footer">
-        <Button variant="ghost" @click="closeModal">关闭</Button>
-        <Button v-if="currentTunnel" variant="outline" @click="copyProxyAddress(currentTunnel)">复制地址</Button>
-        <Button v-if="currentTunnel?.commandPreview" variant="outline" @click="copyCommandPreview(currentTunnel)">复制命令</Button>
-        <Button v-if="currentConfigTunnels.length" variant="destructive" :disabled="operationPending" @click="stopConfigTunnels()">停止隧道</Button>
-        <Button v-else :disabled="operationPending || !selectedSessionId" @click="startCurrentTunnel">启动隧道</Button>
-      </DialogFooter>
+      <TunnelEditor v-else-if="view === 'editor'" :config="editorConfig" :sessions="savedSessions"
+        :group-order="sshStore.groupOrder" :group-prefs="sshStore.groupPrefs" :preferred-session-id="sessionFilter || runtimeSession?.config?.id || preferredSessionId"
+        :runtime-session="runtimeSession" :temporary="editorTemporary" @cancel="returnToList" @complete="onEditorComplete" />
+
+      <template v-else-if="selected">
+        <div class="tunnel-detail">
+          <section class="tunnel-detail-fields">
+            <h3 class="management-section-title">{{ selected.name }}</h3>
+            <dl>
+              <dt>转发类型</dt><dd>{{ tunnelModeLabel(selected.mode) }}</dd>
+              <dt>实际监听</dt><dd class="font-mono">{{ formatAddress(selected.listenHost, selected.listenPort) }}</dd>
+              <dt>访问地址</dt><dd class="font-mono">{{ tunnelAccessAddress(selected) }}</dd>
+              <dt>所属会话</dt><dd>{{ sessionName(selected) }}</dd>
+              <dt>生命周期</dt><dd>{{ selected.temporary ? '随 SSH 会话结束' : '独立规则' }}</dd>
+              <dt>状态</dt><dd :class="{ 'tunnel-error': selected.status === 'failed', 'tunnel-running': selected.status === 'running' }">{{ TUNNEL_STATUS_LABELS[selected.status] }}</dd>
+              <dt v-if="selected.error">异常原因</dt><dd v-if="selected.error" class="tunnel-error">{{ selected.error }}</dd>
+              <dt v-if="tunnelTargetStatus(selected)">目标检测</dt><dd v-if="tunnelTargetStatus(selected)" :class="{ 'tunnel-error': tunnelHasError(selected) }">{{ tunnelTargetStatus(selected) }}<span v-if="selected.targetError" class="tunnel-secondary">{{ selected.targetError }}</span></dd>
+            </dl>
+          </section>
+          <TunnelRoute class="tunnel-detail-route" :rule="selected" :session-label="sessionName(selected)" />
+        </div>
+        <div class="tunnel-detail-footer">
+          <IconButton :icon="ArrowLeft" size="sm" aria-label="返回列表" :action="returnToList" />
+          <div class="tunnel-actions">
+            <IconButton v-if="selected.status === 'running'" :icon="Copy" size="sm" aria-label="复制访问地址" :action="() => operate(() => store.copyAddress(selected))" />
+            <IconButton v-if="selected.commandPreview" :icon="Terminal" size="sm" aria-label="复制转发信息" :action="() => operate(() => copyForwardInfo(selected))" />
+            <IconButton v-if="canOpenWeb(selected)" :icon="ExternalLink" size="sm" aria-label="打开网页" :action="() => operate(() => store.openWeb(selected))" />
+            <IconButton v-if="selected.status === 'running' && selected.mode !== 'dynamic'" :icon="Activity" size="sm" aria-label="检测目标" :disabled="store.isChecking(selected.key)" :action="() => operate(() => store.checkTarget(selected))" />
+            <IconButton v-if="selected.status === 'running'" :icon="Square" size="sm" aria-label="停止隧道" :disabled="store.isPending(selected.key)" :action="() => operate(() => store.stopRule(selected), '隧道已停止')" />
+            <IconButton v-if="selected.config && !selected.runtimeId" :icon="Play" size="sm" aria-label="启动隧道" :disabled="store.isPending(selected.key)" :action="() => operate(() => store.startSaved(selected.config), '隧道已启动')" />
+            <IconButton v-if="selected.config && !selected.runtimeId" :icon="Pencil" size="sm" aria-label="编辑规则" :disabled="store.isPending(selected.key)" :action="() => openEditor(selected.config)" />
+            <IconButton :icon="selected.temporary ? Save : FilePlus" size="sm" :aria-label="selected.temporary ? '另存为独立规则' : '复制规则'" :disabled="!savedSessions.length" :action="() => duplicate(selected)" />
+            <IconButton v-if="selected.config" :icon="Trash2" size="sm" tone="danger" aria-label="删除规则" :disabled="store.isPending(selected.key)" :action="() => remove(selected)" />
+          </div>
+        </div>
+      </template>
     </DialogContent>
   </Dialog>
 </template>
 
 <style scoped>
-.tunnel-toolbar { display: flex; flex-shrink: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--app-border-shadow); }
-.tunnel-status { display: inline-flex; align-items: center; gap: 8px; color: var(--app-text-secondary); font-size: var(--app-font-caption-size); }
-.tunnel-status.is-running, .tunnel-status-dot.is-running { color: var(--app-toast-success); }
-.tunnel-status-dot { width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: currentColor; color: inherit; }
-.tunnel-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
-.tunnel-layout { display: grid; min-height: 0; flex: 1; grid-template-columns: 180px minmax(0, 1fr); gap: 16px; overflow: hidden; }
-.tunnel-sidebar { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: 8px; padding-right: 16px; border-right: 1px solid var(--app-border-shadow); }
-.tunnel-sidebar-label { min-height: var(--app-control-height); display: flex; align-items: center; }
-.tunnel-config-list { min-height: 0; overflow-y: auto; }
-.tunnel-config-rows { display: flex; flex-direction: column; gap: 4px; }
-.tunnel-config-item { display: flex; align-items: center; gap: 4px; padding-right: 4px; border-radius: 8px; transition: background var(--app-motion-control); }
-.tunnel-config-item:hover { background: hsl(var(--foreground) / 0.05); }
-.tunnel-config-item.is-selected { background: hsl(var(--primary) / 0.12); box-shadow: inset 2px 0 hsl(var(--primary)); }
-.tunnel-config-select { display: flex; min-width: 0; min-height: 40px; flex: 1; align-items: center; gap: 8px; padding: 8px 10px; border: 0; border-radius: 8px; color: var(--app-text); background: transparent; text-align: left; }
-.tunnel-config-select:disabled { cursor: not-allowed; opacity: .5; }
-.tunnel-config-select:focus-visible { outline: none; box-shadow: var(--app-focus-shadow); }
-.tunnel-config-select:active { background: hsl(var(--primary) / 0.18); }
-.tunnel-config-select .tunnel-status-dot { color: var(--app-text-muted); }
-.tunnel-config-select .tunnel-status-dot.is-running { color: var(--app-toast-success); }
-.tunnel-config-name { overflow: hidden; font-size: var(--app-font-body-size); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.tunnel-form { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: 16px; overflow-y: auto; padding-right: 4px; scrollbar-gutter: stable; }
-.tunnel-form-section { display: flex; flex-shrink: 0; flex-direction: column; gap: 10px; }
-.tunnel-basic-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.tunnel-connection-fields { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: 12px; }
-.tunnel-advanced { flex-shrink: 0; padding-top: 12px; border-top: 1px solid var(--app-border-shadow); }
-.tunnel-advanced summary { color: var(--app-text-secondary); font-size: var(--app-font-body-size); cursor: pointer; }
-.tunnel-advanced summary:focus-visible { outline: 1px solid var(--app-focus-border); outline-offset: 3px; }
-.tunnel-advanced-fields { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
-.tunnel-advanced-fields .management-field { max-width: 240px; }
-.tunnel-public-bind { display: flex; align-items: center; gap: 10px; font-size: var(--app-font-body-size); }
-@media (max-width: 680px) {
-  .tunnel-toolbar-actions { display: grid; width: 100%; grid-template-columns: var(--app-control-height) repeat(2, minmax(0, 1fr)); gap: 6px; }
-  .tunnel-toolbar-actions :deep([data-slot="button"]) { min-width: 0; padding-inline: 8px; }
-  .tunnel-stop-all { grid-column: 1 / -1; }
-  .tunnel-basic-fields { grid-template-columns: minmax(0, 1fr); }
-  .tunnel-layout { display: flex; flex-direction: column; overflow-y: auto; }
-  .tunnel-sidebar { max-height: 190px; flex-shrink: 0; gap: 8px; padding: 0 0 16px; border-right: 0; border-bottom: 1px solid var(--app-border-shadow); }
-  .tunnel-form { flex-shrink: 0; overflow: visible; padding-right: 0; }
-  .tunnel-connection-fields { grid-template-columns: minmax(0, 1fr) 100px; gap: 16px 12px; }
+.tunnel-manager { gap: 12px; }
+.tunnel-list-layout { display: grid; flex: 1; min-height: 0; grid-template-columns: clamp(172px, 21%, 220px) minmax(0, 1fr); gap: 14px; overflow: hidden; }
+.tunnel-session-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding-right: 10px; border-right: 1px solid var(--app-border-shadow); overflow: hidden; }
+.tunnel-session-heading { display: flex; align-items: center; min-height: 32px; padding: 4px 8px; border-bottom: 1px solid var(--app-panel-divider); }
+.tunnel-session-heading strong { font-size: 13px; }
+.tunnel-list-main { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: 10px; }
+.tunnel-toolbar, .tunnel-detail-footer { display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; gap: 8px; }
+.tunnel-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; flex-shrink: 0; }
+.tunnel-filters { display: grid; grid-template-columns: minmax(0, 1fr) 130px; gap: 8px; flex-shrink: 0; align-items: center; }
+.tunnel-list-viewport { min-height: 0; flex: 1; overflow: auto; scrollbar-gutter: stable; }
+.tunnel-row { display: grid; grid-template-columns: minmax(125px,1fr) minmax(145px,1.05fr) minmax(140px,1.05fr) minmax(105px,.75fr) 116px; min-width: 680px; gap: 8px; align-items: center; padding: 6px 5px; border-bottom: 1px solid var(--app-border-shadow); }
+.tunnel-list-head { position: sticky; top: 0; z-index: 1; height: 32px; background: var(--app-bg-dialog); font-size: var(--app-font-caption-size); color: var(--app-text-secondary); }
+.tunnel-list-spacer { position: relative; }
+.tunnel-list-body { position: absolute; top: 0; right: 0; left: 0; }
+.tunnel-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tunnel-cell strong { font-weight: 600; }
+.tunnel-secondary { display: block; font-size: var(--app-font-caption-size); color: var(--app-text-secondary); }
+.tunnel-ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tunnel-running { color: var(--app-toast-success); }
+.tunnel-error { color: var(--color-danger); }
+.tunnel-count { flex-shrink: 0; border-top: 1px solid var(--app-border-shadow); padding-top: 8px; }
+.tunnel-detail { display: grid; grid-template-columns: minmax(0,1fr) minmax(215px,.64fr); flex: 1; min-height: 0; gap: 20px; overflow-y: auto; }
+.tunnel-detail-fields { min-width: 0; }
+.tunnel-detail-fields dl { display: grid; grid-template-columns: 110px minmax(0,1fr); gap: 12px; margin-top: 16px; }
+.tunnel-detail-fields dt { color: var(--app-text-secondary); }
+.tunnel-detail-fields dd { margin: 0; overflow-wrap: anywhere; }
+.tunnel-detail-route { align-self: start; border-left: 1px solid var(--app-border-shadow); padding-left: 20px; }
+.tunnel-detail-footer { padding-top: 12px; border-top: 1px solid var(--app-border-shadow); }
+@media(max-width: 640px) {
+  .tunnel-list-layout { grid-template-columns: 1fr; grid-template-rows: minmax(110px, .33fr) minmax(0, 1fr); gap: 10px; }
+  .tunnel-session-sidebar { border-right: 0; padding-right: 0; border-bottom: 1px solid var(--app-border-shadow); padding-bottom: 8px; }
+  .tunnel-filters { grid-template-columns: minmax(0, 1fr) 110px; }
+  .tunnel-detail { grid-template-columns: 1fr; }
+  .tunnel-detail-route { padding-left: 0; border-left: 0; }
 }
 </style>

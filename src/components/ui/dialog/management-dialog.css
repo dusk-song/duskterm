@@ -20,7 +20,7 @@
 }
 
 .management-dialog.tunnel-dialog[data-slot="dialog-content"] {
-  width: 860px;
+  width: 1020px;
   max-width: 92vw;
   height: min(700px, calc(100dvh - 2rem));
   max-height: calc(100dvh - 2rem);

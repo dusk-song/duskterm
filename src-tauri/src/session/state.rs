@@ -10,6 +10,7 @@ pub struct SessionRuntimeState {
     pub lifecycle: LifecycleState,
     pub terminal: TerminalState,
     pub ssh: Option<ManagedSshRuntime>,
+    pub ssh_config: Option<crate::ssh::SshConfig>,
     pub shell_channels: HashMap<String, ManagedSshRuntime>,
     pub local_config: Option<crate::local_terminal::LocalTerminalConfig>,
     pub sftp: Option<ManagedSftpRuntime>,
@@ -40,6 +41,7 @@ impl Default for SessionRuntimeState {
             lifecycle: LifecycleState::default(),
             terminal: TerminalState::default(),
             ssh: None,
+            ssh_config: None,
             shell_channels: HashMap::new(),
             local_config: None,
             sftp: None,
@@ -151,6 +153,7 @@ pub struct TunnelRuntimeState {
 pub struct ManagedTunnelRuntime {
     pub shutdown: Option<oneshot::Sender<()>>,
     pub task: Option<tokio::task::JoinHandle<()>>,
+    pub probe_slot: Option<crate::ssh::SharedSshSessionSlot>,
 }
 
 pub struct ManagedSshRuntime {
