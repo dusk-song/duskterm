@@ -1,9 +1,8 @@
 <script setup>
 import { onMounted, ref } from 'vue';
-import { Check, X } from '@lucide/vue';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import RedisIconButton from './RedisIconButton.vue';
+import { Button } from '@/components/ui/button';
 import { byteLabel } from './redisBytes';
 
 defineProps({
@@ -46,8 +45,8 @@ function save() {
         <Input :model-value="entry.score" inputmode="decimal" :disabled="busy" @update:model-value="update('score', $event)" />
       </label>
     <div class="flex justify-end gap-1.5">
-      <RedisIconButton label="取消" :disabled="busy" @click="emit('cancel')"><X /></RedisIconButton>
-      <RedisIconButton type="submit" label="保存成员" variant="default" :disabled="saveDisabled"><Check /></RedisIconButton>
+      <Button size="sm" variant="outline" type="button" :disabled="busy" @click="emit('cancel')">取消</Button>
+      <Button size="sm" type="submit" :disabled="saveDisabled">{{ entry.kind === 'hash' ? '保存字段' : entry.kind === 'list' ? '保存元素' : '保存成员' }}</Button>
     </div>
   </form>
 </template>

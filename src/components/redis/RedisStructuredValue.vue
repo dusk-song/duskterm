@@ -7,7 +7,6 @@ import { Textarea } from '@/components/ui/textarea';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import SettingsSelect from '@/components/settings/SettingsSelect.vue';
 import RedisJsonTree from './RedisJsonTree.vue';
-import RedisTypeBadge from './RedisTypeBadge.vue';
 import RedisValueView from './RedisValueView.vue';
 import { byteLabel, complete, decodeBytes, formatJson, readText } from './redisBytes';
 import { redisErrorMessage } from './redisRecovery';
@@ -16,13 +15,15 @@ const props = defineProps({
   selectedKey: { type: String, required: true },
   kind: { type: String, required: true },
   generation: { type: Number, required: true },
+  optionalView: { type: String, default: '' },
+  refreshToken: { type: Number, default: 0 },
   request: { type: Function, required: true },
   saveJson: { type: Function, required: true },
   connected: Boolean,
   writable: Boolean,
 });
 const draft = defineModel('draft', { default: null });
-const view = ref(primaryView(props.kind));
+const view = ref(primaryView(props.kind) || props.optionalView);
 const argument = ref(initialArgument(view.value));
 const activeArgument = ref(argument.value);
 const result = shallowRef(null);
@@ -31,13 +32,9 @@ const error = ref('');
 const saving = ref(false);
 let revision = 0;
 
-const optionalViews = computed(() => {
-  if (props.kind === 'string') return [{ value: 'bitmap', label: 'Bitmap' }, { value: 'hyperloglog', label: 'HyperLogLog' }];
-  return props.kind === 'zset' ? [{ value: 'geo', label: 'Geo 坐标' }] : [];
-});
 const viewOptions = computed(() => props.kind === 'stream' ? [
   { value: 'stream', label: '消息' }, { value: 'stream_groups', label: '消费组' },
-] : optionalViews.value);
+] : []);
 const argumentLabel = computed(() => ({
   stream: '起始消息 ID（含）', json: 'JSON 路径', bitmap: '起始字节偏移', geo: '成员名', vectorset: '向量元素名',
 })[view.value]);
@@ -115,7 +112,7 @@ watch(() => [props.selectedKey, props.kind], () => {
     argument.value = activeArgument.value = draft.value.path;
     result.value = { items: [[draft.value.observed]] };
   } else {
-    changeView(primaryView(props.kind));
+    changeView(primaryView(props.kind) || props.optionalView);
   }
 }, { immediate: true });
 watch(() => [props.connected, props.generation], () => {
@@ -124,6 +121,12 @@ watch(() => [props.connected, props.generation], () => {
   if (!editing.value && props.connected && view.value && (view.value !== 'geo' || argument.value)) {
     void query();
   }
+});
+watch(() => props.optionalView, value => {
+  if (!primaryView(props.kind)) changeView(value);
+});
+watch(() => props.refreshToken, () => {
+  if (!editing.value && props.connected && view.value) void query();
 });
 
 function edit() {
@@ -168,11 +171,6 @@ async function save() {
     <div v-if="viewOptions.length" class="flex flex-wrap items-center gap-2">
       <SettingsSelect v-if="kind === 'stream'" :model-value="view" :options="viewOptions" class="!w-28"
         aria-label="Stream 视图" :disabled="!connected" @update:model-value="changeView" />
-      <Button v-for="option in kind === 'stream' ? [] : viewOptions" :key="option.value" type="button" size="xs"
-        :variant="view === option.value ? 'secondary' : 'outline'" :aria-pressed="view === option.value"
-        :aria-label="option.label" :disabled="!connected" @click="changeView(view === option.value ? '' : option.value)">
-        <RedisTypeBadge :kind="option.value" />
-      </Button>
     </div>
     <form v-if="argumentLabel" class="flex flex-wrap items-center gap-2" @submit.prevent="query()">
       <Label>{{ argumentLabel }}

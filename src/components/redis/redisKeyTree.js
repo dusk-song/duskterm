@@ -1,4 +1,5 @@
 import { readText } from './redisBytes.js';
+import { redisKeyIdentity } from './redisKeyScan.js';
 const labels = new Intl.Collator();
 
 // Keep full keys and byte identities on leaves; only the presentation is grouped.
@@ -18,7 +19,7 @@ export function buildRedisKeyTree(keys, separator = ':') {
       });
       node = node.children.get(part);
     }
-    node.leaves.push({ ...row, id: 'key:' + row.key.base64, label: parts.at(-1) || '（空）', fullLabel: row.label });
+    node.leaves.push({ ...row, id: redisKeyIdentity(row), label: parts.at(-1) || '（空）', fullLabel: row.label });
   }
   function sort(node) {
     node.groups = [...node.children.values()].sort((a, b) => labels.compare(a.label, b.label));

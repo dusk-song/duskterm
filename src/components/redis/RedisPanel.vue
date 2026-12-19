@@ -1,11 +1,11 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue';
-import { ArrowDown, ArrowLeft, ArrowRightToLine, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Download, Eye, Folder, ListChecks, Pencil, Plus, RefreshCw, Search, Square, TextCursorInput, Timer, Trash2, X } from '@lucide/vue';
+import { ArrowDown, ArrowLeft, ArrowRightToLine, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Download, Ellipsis, Eye, Folder, ListChecks, Pencil, Plus, RefreshCw, Search, Square, TextCursorInput, Timer, Trash2, X } from '@lucide/vue';
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import Badge from '@/components/ui/badge/Badge.vue';
 import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -25,15 +25,18 @@ import RedisIconButton from './RedisIconButton.vue';
 import RedisEntryEditor from './RedisEntryEditor.vue';
 import RedisTypeBadge from './RedisTypeBadge.vue';
 import RedisStructuredValue from './RedisStructuredValue.vue';
+import RedisAdvancedViewMenu from './RedisAdvancedViewMenu.vue';
 import RedisBatchDialog from './RedisBatchDialog.vue';
-import { editableRedisType, redisKeyTypes, redisTypeByName, redisTypes as kinds } from './redisTypes';
+import RedisCreateKeyForm from './RedisCreateKeyForm.vue';
+import { editableRedisType, redisKeyTypes, redisTypeByName } from './redisTypes';
 import { byteLabel, commandArgs, complete, decodeBytes, encodeText, formatStringInput, readText, validateStringInput } from './redisBytes';
+import { createRedisKeyDraft, readScore, readUnsigned } from './redisCreateKey';
 import { isRedisConnectionError, redisErrorMessage, redisReconnectDelay, sameRedisPrimary } from './redisRecovery';
 import { changeVerificationTargets, consoleVerificationTargets } from './redisVerification';
 import { clusterTopology, formatRedisEndpoint, replicationTopology, sentinelTopology } from './redisTopology';
 import { parseRedisInfo, redisDatabaseOptions } from './redisInfo';
 import { buildRedisKeyTree, flattenRedisKeyTree } from './redisKeyTree';
-import { scanRedisKeyPages } from './redisKeyScan';
+import { redisKeyScanOptions, scanRedisKeyPages } from './redisKeyScan';
 import { matchesRedisKey, patchRedisKeyRows } from './redisKeyPatch';
 import { swapRedisListEntries } from './redisListMove';
 
@@ -93,6 +96,8 @@ const { visibleItems, totalHeight, translateY, scrollTop, setScrollTop, setViewp
   useVirtualList({ items: keyRows, rowHeight, overscan: 4 });
 const selected = ref(null);
 const detail = shallowRef(null);
+const detailGeneration = ref(0);
+const detailError = ref('');
 const nextKeyCursor = ref('0');
 const info = shallowRef({});
 const infoCategory = ref('');
@@ -107,15 +112,18 @@ const scanPending = ref(false);
 const scanStopRequested = ref(false);
 const scanComplete = ref(false);
 const scanInvalidated = ref(false);
+const scanError = ref('');
 const scanCount = ref(0);
 const scanAllMode = ref(false);
 const memberInput = ref('');
 const memberPattern = ref('');
 const memberSearchable = computed(() => ['hash', 'set', 'zset'].includes(detail.value?.kind));
-const structured = computed(() => ['stream', 'json', 'bitmap', 'timeseries', 'vectorset', 'string', 'zset'].includes(detail.value?.kind));
+const advancedView = ref('');
+const structured = computed(() => ['stream', 'json', 'bitmap', 'timeseries', 'vectorset'].includes(detail.value?.kind) || !!advancedView.value);
 const structuredDraft = shallowRef(null);
 const structuredDirty = computed(() => !!structuredDraft.value);
 const structuredRevision = ref(0);
+const structuredRefresh = ref(0);
 const batchMode = ref(false);
 const batchKeys = shallowRef(new Map());
 const batchDialog = shallowRef(null);
@@ -162,13 +170,15 @@ const writeBlocked = computed(() => !!writeState.value);
 const writeUncertain = computed(() => writeBlocked.value && !writeState.value.pending);
 const readOnly = computed(() => !!props.session.config.redis?.readOnly || props.session.capabilities?.write === 'read_only');
 const canWrite = computed(() => connected.value && !readOnly.value && !writeBlocked.value && !saving.value && !dbPending.value);
+const detailReady = computed(() => !!detail.value && !detailError.value && detailGeneration.value === props.session.generation
+  && sameRedisPrimary(detail.value.primary, props.session.primary));
 const requestedDb = computed(() => readUnsigned(dbInput.value, 4294967295));
 const primaryLabel = computed(() => formatRedisEndpoint(props.session.primary));
 const verificationReady = computed(() => task.value?.type === 'verify'
   && task.value.rows !== null && !task.value.rows.some(row => row.error) && !task.value.pending && connected.value
   && task.value.db === db.value && task.value.generation === props.session.generation
   && task.value.operationId === writeState.value?.operationId);
-const keyWritable = computed(() => canWrite.value && editableRedisType.has(detail.value?.kind)
+const keyWritable = computed(() => canWrite.value && detailReady.value && editableRedisType.has(detail.value?.kind)
   && detail.value?.ttlMs !== -2 && !detailPending.value && !confirmingDelete.value && !moving.value);
 const editable = computed(() => keyWritable.value && !task.value);
 const entryTask = computed(() => task.value?.type === 'entry' ? task.value : null);
@@ -189,11 +199,8 @@ const editedName = computed(() => {
 });
 const editedTtl = computed(() => draft.value?.ttlInput != null ? parseTtlInput(draft.value.ttlInput) : null);
 const draftError = computed(() => editedString.value?.error || editedName.value?.error || editedTtl.value?.error);
-const newString = computed(() => task.value?.type === 'create' && task.value.kind === 'string'
-  ? validateStringInput(task.value.stringInput) : null);
-const newTtl = computed(() => task.value?.type === 'create' ? parseTtlInput(task.value.ttlInput) : null);
-const taskSubmitDisabled = computed(() => !canWrite.value || !!newString.value?.error
-  || !!newTtl.value?.error || entryTask.value?.action === 'update' && !hasEntryChanges(entryTask.value));
+const entrySubmitDisabled = computed(() => !canWrite.value || entryTask.value && (!detailReady.value || entryTask.value.generation !== props.session.generation
+    || entryTask.value.db !== db.value || entryTask.value.action === 'update' && !hasEntryChanges(entryTask.value)));
 const dirty = computed(() => {
   const change = draft.value;
   if (!change) return false;
@@ -203,7 +210,7 @@ const dirty = computed(() => {
   if (change.action === 'string') return editedString.value.base64 !== change.expected;
   return !!change.action;
 });
-const selectionOutsideFilter = computed(() => selected.value && !keys.value.some(row => row.key.base64 === selected.value.base64) && (pattern.value || kind.value));
+const selectionOutsideFilter = computed(() => selected.value && !keys.value.some(row => complete(row.key) && row.key.base64 === selected.value.base64) && (pattern.value || kind.value));
 const ttlLabel = computed(() => {
   const ttl = detail.value?.ttlMs;
   if (ttl === -1) return '永久';
@@ -241,23 +248,11 @@ const topologyRows = computed(() => {
 const keyLabel = computed(() => selected.value ? byteLabel(selected.value) : '');
 const targetLabel = computed(() => props.session.name + ' · DB ' + db.value);
 
-function readUnsigned(value, max) {
-  const text = value.trim();
-  const number = Number(text);
-  return /^\d+$/.test(text) && Number.isSafeInteger(number) && number <= max ? number : null;
-}
-
 function parseTtlInput(value) {
   const text = String(value ?? '').trim();
   if (!text || text === '-1') return { ttlMs: 0 };
   const seconds = readUnsigned(text, 31536000000);
   return seconds === null || seconds === 0 ? { error: 'TTL 须为正整数，单位秒；-1 或留空为永久' } : { ttlMs: seconds * 1000 };
-}
-
-function readScore(value) {
-  const text = value.trim();
-  const number = Number(text);
-  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text) && Number.isFinite(number) ? number : null;
 }
 
 async function request(command, data = {}, targetDb = db.value) {
@@ -276,12 +271,13 @@ function reportRequestError(cause) {
 }
 
 function entrySignature(row, kind = detail.value?.kind) {
-  return row.index ?? (kind === 'hash' ? row.field.base64 : row.value.base64);
+  return row.index ?? (row.identity || (kind === 'hash' ? row.field.base64 : row.value.base64));
 }
 
 function formatKeyRow(row) {
   const text = readText(row.key);
-  return { ...row, text, label: byteLabel(row.key, text) };
+  const label = row.identity ? `超长键 · ${row.key.length} B · ${row.identity.slice(0, 8)}` : byteLabel(row.key, text);
+  return { ...row, text, label };
 }
 
 function patchKeyCache(removed, added = []) {
@@ -303,8 +299,10 @@ async function loadKeys(reset = true, all = false, retain = false) {
   const generation = props.session.generation;
   const filterPattern = pattern.value;
   const filterKind = kind.value;
+  const scanOptions = redisKeyScanOptions(filterPattern, filterKind, all);
   scanStopRequested.value = false;
   scanPending.value = true;
+  scanError.value = '';
   scanAllMode.value = all;
   scanCount.value = reset ? 0 : keys.value.length;
   if (reset) {
@@ -321,24 +319,27 @@ async function loadKeys(reset = true, all = false, retain = false) {
   try {
     await scanRedisKeyPages({
       start: nextKeyCursor.value, initial: reset ? [] : keys.value,
-      limit: all ? Infinity : 500,
-      maxPages: all ? Infinity : 80,
-      readPage: start => request('redis_scan', { start, pattern: filterPattern, kind: filterKind, bulk: all }, database),
+      ...scanOptions, publishIntermediate: !retain,
+      readPage: async start => {
+        const result = await request('redis_scan', { start, pattern: filterPattern, kind: filterKind, bulk: scanOptions.bulk }, database);
+        if (revision === scanRevision && database === db.value) redis.reportHealth(props.session.id, generation, result);
+        return result;
+      },
       formatRow: formatKeyRow,
-      isCurrent: () => revision === scanRevision && generation === props.session.generation && database === db.value,
-      shouldPause: () => scanStopRequested.value || !connected.value || !all && (!props.active || page.value !== 'data'),
+      isCurrent: () => !disposed && connected.value && revision === scanRevision && generation === props.session.generation && database === db.value,
+      shouldPause: () => scanStopRequested.value || !scanOptions.bulk && (!props.active || page.value !== 'data'),
       onProgress: count => { scanCount.value = count; },
       onUpdate: result => {
-        if (retain && !result.finished) return;
         keys.value = patchRedisKeyRows(result.keys, changes);
         nextKeyCursor.value = result.cursor;
         scanComplete.value = result.complete;
       },
     });
   } catch (cause) {
-    if (props.active && revision === scanRevision) {
-      if (/Redis (拓扑已变化|集群扫描节点已变化)/.test(redisErrorMessage(cause))) scanInvalidated.value = true;
-      reportRequestError(cause);
+    if (revision === scanRevision && generation === props.session.generation && database === db.value) {
+      scanError.value = redisErrorMessage(cause);
+      if (retain || /Redis (拓扑已变化|集群扫描节点已变化)/.test(scanError.value)) scanInvalidated.value = true;
+      if (props.active) reportRequestError(cause);
     }
   } finally {
     if (revision === scanRevision) scanPending.value = false;
@@ -384,12 +385,25 @@ function findMembers() {
 }
 
 async function loadDetail(reset = true, preservePosition = false, retain = preservePosition) {
-  if (!connected.value || !selected.value || (!reset && detailPending.value)) return;
+  if (!connected.value || !selected.value || (!reset && (detailPending.value || !detailReady.value))) return;
   const revision = ++detailRevision;
   detailPending.value = true;
   const key = selected.value.base64;
+  const database = db.value;
+  const generation = props.session.generation;
   const pattern = memberPattern.value || null;
   const previous = detail.value;
+  const isCurrent = () => !disposed && connected.value && revision === detailRevision && database === db.value
+    && generation === props.session.generation && key === selected.value?.base64;
+  const readPage = async start => {
+    const result = await request('redis_detail', { key, start, memberPattern: pattern }, database);
+    if (!isCurrent()) return null;
+    if (!sameRedisPrimary(result.primary, props.session.primary)) {
+      redis.reportHealth(props.session.id, generation, result);
+      return null;
+    }
+    return result;
+  };
   const pagesToRead = preservePosition ? Math.max(detailPageCount, Math.ceil((previous?.entries.length ?? 0) / 32)) : 1;
   if (reset && !retain) {
     detail.value = null;
@@ -397,14 +411,16 @@ async function loadDetail(reset = true, preservePosition = false, retain = prese
     if (detailViewport.value) detailViewport.value.scrollTop = 0;
   }
   try {
-    let result = await request('redis_detail', { key, start: reset ? '0' : previous.nextCursor, memberPattern: pattern });
-    if (revision !== detailRevision) return;
+    let result = await readPage(reset ? '0' : previous.nextCursor);
+    if (!result) return;
+    if (!reset && result.kind !== previous.kind) return loadDetail(true);
     let pagesRead = 1;
     const searchedKind = result.kind;
     while (pattern && result.kind === searchedKind && !result.entries.length && result.nextCursor !== '0' && pagesRead < 4) {
       const start = result.nextCursor;
-      result = await request('redis_detail', { key, start, memberPattern: pattern });
-      if (revision !== detailRevision) return;
+      result = await readPage(start);
+      if (!result) return;
+      if (result.kind !== searchedKind) throw new Error('键类型已变化，请重新读取');
       pagesRead += 1;
       if (start === result.nextCursor) break;
     }
@@ -413,10 +429,10 @@ async function loadDetail(reset = true, preservePosition = false, retain = prese
       const entries = new Map(result.entries.map(row => [entrySignature(row, kind), row]));
       while (pagesRead < pagesToRead && result.nextCursor !== '0' && entries.size < previous.entries.length) {
         const start = result.nextCursor;
-        result = await request('redis_detail', { key, start, memberPattern: pattern });
-        if (revision !== detailRevision) return;
+        result = await readPage(start);
+        if (!result) return;
         pagesRead += 1;
-        if (result.kind !== kind) break;
+        if (result.kind !== kind) throw new Error('键类型已变化，请重新读取');
         for (const row of result.entries) entries.set(entrySignature(row, kind), row);
         if (start === result.nextCursor) break;
       }
@@ -425,6 +441,7 @@ async function loadDetail(reset = true, preservePosition = false, retain = prese
     if (result.kind === 'none') {
       detailPageCount = 0;
       detail.value = null;
+      detailError.value = '键已过期或被删除';
       if (props.active) toast.info('键已过期或被删除');
       return;
     }
@@ -433,10 +450,16 @@ async function loadDetail(reset = true, preservePosition = false, retain = prese
       for (const row of result.entries) unique.set(entrySignature(row), row);
       result.entries = [...unique.values()];
     }
-    detailPageCount = reset ? pagesRead : detailPageCount + 1;
+    detailPageCount = reset ? pagesRead : detailPageCount + pagesRead;
+    detailGeneration.value = generation;
+    detailError.value = '';
     detail.value = result;
+    return true;
   } catch (cause) {
-    if (props.active && revision === detailRevision) reportRequestError(cause);
+    if (isCurrent()) {
+      detailError.value = redisErrorMessage(cause);
+      if (props.active) reportRequestError(cause);
+    }
   } finally {
     if (revision === detailRevision) detailPending.value = false;
   }
@@ -549,7 +572,12 @@ watch([db, () => props.session.generation], () => {
 watch(() => selected.value?.base64, () => {
   memberInput.value = '';
   memberPattern.value = '';
+  advancedView.value = '';
+  detailError.value = '';
 }, { flush: 'sync' });
+watch(() => detail.value?.kind, (current, previous) => {
+  if (current !== previous) advancedView.value = '';
+});
 watch([() => props.active, connected, page, () => selected.value?.base64, db, () => props.session.generation],
   ([active, online, currentPage, key, database, generation], _, onCleanup) => {
     if (!active || !online || currentPage !== 'data' || key == null) return;
@@ -557,13 +585,16 @@ watch([() => props.active, connected, page, () => selected.value?.base64, db, ()
     let timer;
     onCleanup(() => { cancelled = true; clearTimeout(timer); });
     const poll = async () => {
-      if (!saving.value && !dbPending.value && !detailPending.value && detail.value && !task.value) {
+      if (!saving.value && !dbPending.value && !detailPending.value && detailReady.value && !task.value) {
         const revision = detailRevision;
         try {
-          const ttlMs = await request('redis_ttl', { key }, database);
-          if (!cancelled && revision === detailRevision && generation === props.session.generation && detail.value
-            && detail.value.ttlMs !== ttlMs) {
-            detail.value = { ...detail.value, ttlMs };
+          const health = await request('redis_ttl', { key }, database);
+          if (!cancelled && revision === detailRevision && generation === props.session.generation && detailReady.value) {
+            if (!sameRedisPrimary(health.primary, props.session.primary)) {
+              redis.reportHealth(props.session.id, generation, health);
+            } else if (detail.value.ttlMs !== health.ttlMs) {
+              detail.value = { ...detail.value, ttlMs: health.ttlMs };
+            }
           }
         } catch (cause) {
           if (!cancelled) redis.reportFailure(props.session.id, generation, cause);
@@ -794,9 +825,18 @@ async function refresh() {
   if (task.value || !await canLeave()) return;
   await Promise.all([
     loadKeys(true, scanAllMode.value, true),
-    selected.value ? loadDetail(true, true) : loadInfo('status'),
+    selected.value ? reloadDetail() : loadInfo('status'),
     loadDatabases(),
   ]);
+}
+
+async function reloadDetail() {
+  if (await loadDetail(true, true)) structuredRefresh.value += 1;
+}
+
+async function refreshDetail() {
+  if (!connected.value || !selected.value || detailPending.value || task.value && !entryTask.value || !await canLeave()) return;
+  await reloadDetail();
 }
 
 function openVerification() {
@@ -971,8 +1011,7 @@ async function moveEntry(row, direction) {
     await nextTick();
     if (props.active) {
       const target = detailViewport.value?.querySelector('[data-list-index="' + position + '"]');
-      const button = target?.querySelector('[data-list-move="' + direction + '"]:not([disabled])')
-        ?? target?.querySelector('[data-list-move]:not([disabled])');
+      const button = target?.querySelector('[data-member-menu]:not([disabled])');
       button?.focus({ preventScroll: true });
       button?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
@@ -1002,7 +1041,7 @@ function openTtlEditor() {
 }
 
 async function applyEntry(entry) {
-  if (entry.db !== db.value || entry.generation !== props.session.generation || entry.key !== selected.value?.base64) {
+  if (!detailReady.value || entry.db !== db.value || entry.generation !== props.session.generation || entry.key !== selected.value?.base64) {
     toast.warning('连接或目标键已变化，请重新打开此操作');
     return false;
   }
@@ -1100,7 +1139,7 @@ async function apply(change) {
 }
 
 async function saveJson(change) {
-  if (!canWrite.value || change.key !== selected.value?.base64 || task.value) return false;
+  if (!canWrite.value || !detailReady.value || detailPending.value || detail.value.ttlMs === -2 || change.key !== selected.value?.base64 || task.value) return false;
   const targetDb = db.value;
   const expectedPrimary = props.session.primary;
   saving.value = true;
@@ -1190,7 +1229,7 @@ async function saveDraft(leaving = false) {
   }
   if (writeBlocked.value || draftError.value) return false;
   const { generation, stringInput, renameInput: name, ttlInput, initialTtl, ...pending } = draft.value;
-  if (generation !== props.session.generation || !selected.value || !detail.value) {
+  if (generation !== props.session.generation || !selected.value || !detailReady.value) {
     toast.warning('连接已变化，请放弃当前编辑后重新读取键详情');
     return false;
   }
@@ -1229,39 +1268,35 @@ async function saveDraft(leaving = false) {
 
 function discardDraft() {
   draft.value = null;
+  if (!detailReady.value && connected.value && selected.value && !detailPending.value) void reloadDetail();
 }
 
-async function submitTask() {
-  const current = task.value;
-  if (!current || taskSubmitDisabled.value) return;
+async function submitEntryTask() {
+  const current = entryTask.value;
+  if (!current || current.action === 'view' || entrySubmitDisabled.value) return;
   if (current.db !== db.value || current.generation !== props.session.generation) {
     toast.warning('连接或数据库已变化，请关闭此操作并重新打开');
     return;
   }
-  if (current.type === 'entry') {
-    if (current.action === 'view' || !await applyEntry(current)) return;
-    closeTask();
-    await loadDetail(true, true);
+  if (!await applyEntry(current)) return;
+  closeTask();
+  await loadDetail(true, true);
+}
+
+async function submitCreate(change) {
+  const current = task.value;
+  if (current?.type !== 'create' || !canWrite.value) return;
+  if (current.db !== db.value || current.generation !== props.session.generation) {
+    toast.warning('连接或数据库已变化，请重新打开新建键');
     return;
   }
-  if (current.type === 'create') {
-    const score = current.kind === 'zset' ? readScore(current.score) : undefined;
-    if (!current.key || score === null) {
-      toast.warning('请填写键名和有效的初始值');
-      return;
-    }
-    const key = encodeText(current.key);
-    const change = newString.value
-      ? { action: 'create', kind: 'string', key, valueBase64: newString.value.base64 }
-      : { action: 'create', kind: current.kind, key, field: encodeText(current.field), value: current.value, score };
-    if (newTtl.value.ttlMs > 0) change.ttlMs = newTtl.value.ttlMs;
-    if (!await apply(change)) return;
-    patchKeyCache([], [{ key, kind: change.kind }]);
-    closeTask(false);
-    selected.value = { base64: key, length: atob(key).length };
-    narrowView.value = 'detail';
-  } else return;
-  if (selected.value) await loadDetail();
+  if (!await apply(change)) return;
+  if (disposed || task.value !== current || current.db !== db.value || current.generation !== props.session.generation) return;
+  patchKeyCache([], [{ key: change.key, kind: change.kind }]);
+  closeTask(false);
+  selected.value = { base64: change.key, length: atob(change.key).length };
+  narrowView.value = 'detail';
+  await loadDetail();
   void loadDatabases();
   if (props.active) focusBrowser();
 }
@@ -1269,9 +1304,7 @@ async function submitTask() {
 async function createKey() {
   if (!canWrite.value || task.value || !await canLeave()) return;
   showTask({
-    type: 'create', title: '新建键', kind: 'string', key: '', field: '', value: '', score: '0',
-    stringInput: { format: 'utf8', text: '' },
-    ttlInput: '',
+    type: 'create', title: '新建键', createDraft: createRedisKeyDraft(),
   });
 }
 
@@ -1355,7 +1388,11 @@ async function syncConsoleKey(key, database, generation) {
   try {
     const result = await request('redis_detail', { key, start: '0', metadataOnly: true }, database);
     if (disposed || db.value !== database || generation !== props.session.generation) return;
-    const existed = keys.value.some(row => row.key.base64 === key);
+    if (!sameRedisPrimary(result.primary, props.session.primary)) {
+      redis.reportHealth(props.session.id, generation, result);
+      return;
+    }
+    const existed = keys.value.some(row => complete(row.key) && row.key.base64 === key);
     const present = result.kind !== 'none';
     patchKeyCache(present ? [] : [key], present ? [{ key, kind: result.kind }] : []);
     if (selected.value?.base64 === key) void loadDetail(true, true);
@@ -1444,8 +1481,8 @@ function focusKeys(event) {
                     v-memo="[row, selected?.base64 === row.key?.base64, !!task, batchMode, batchKeys.has(row.key?.base64)]"
                     :text="row.group ? row.label : (row.fullLabel || row.label) + '\n' + (redisTypeByName.get(row.kind)?.label ?? row.kind)" side="right">
                     <Button data-redis-row :data-redis-group="row.group ? '' : undefined" :data-redis-key="row.group ? undefined : ''"
-                      :variant="!row.group && (batchMode ? batchKeys.has(row.key.base64) : selected?.base64 === row.key.base64) ? 'secondary' : 'ghost'"
-                      :aria-pressed="row.group ? undefined : batchMode ? batchKeys.has(row.key.base64) : selected?.base64 === row.key.base64"
+                      :variant="!row.group && complete(row.key) && (batchMode ? batchKeys.has(row.key.base64) : selected?.base64 === row.key.base64) ? 'secondary' : 'ghost'"
+                      :aria-pressed="row.group ? undefined : complete(row.key) && (batchMode ? batchKeys.has(row.key.base64) : selected?.base64 === row.key.base64)"
                       :aria-expanded="row.group ? row.expanded : undefined" size="sm" class="w-full !justify-start gap-1.5 !transition-none"
                       :class="{ 'disabled:opacity-75': !row.group && task && complete(row.key) }"
                       :style="{ height: rowHeight + 'px', paddingLeft: 'min(' + (8 + row.depth * 14) + 'px, 25%)' }"
@@ -1453,7 +1490,7 @@ function focusKeys(event) {
                       <span class="flex size-3.5 shrink-0 items-center justify-center" aria-hidden="true">
                         <ChevronDown v-if="row.group && row.expanded" />
                         <ChevronRight v-else-if="row.group" />
-                        <Check v-else-if="batchMode && batchKeys.has(row.key.base64)" />
+                        <Check v-else-if="batchMode && complete(row.key) && batchKeys.has(row.key.base64)" />
                       </span>
                       <Folder v-if="row.group" class="text-muted-foreground" aria-hidden="true" />
                       <RedisTypeBadge v-else :kind="row.kind" compact />
@@ -1465,10 +1502,12 @@ function focusKeys(event) {
               <p v-if="!keys.length" class="p-2 text-xs text-muted-foreground">{{ scanPending ? '正在扫描匹配的键…' : !scanComplete ? '尚未扫描完成' : '没有匹配的键' }}</p>
             </div>
             <footer class="flex min-h-8 shrink-0 items-center justify-between gap-1 border-t border-border px-2.5 py-1 text-xs text-muted-foreground">
-              <span aria-live="polite">{{ scanInvalidated ? '节点已变化，请重新扫描' : scanPending ? '扫描中 · 已找到 ' + scanCount + ' 个键' : '已加载 ' + keys.length + ' 个键' }}</span>
+              <TooltipHint :text="scanError">
+                <span aria-live="polite">{{ scanPending ? '扫描中 · 已找到 ' + scanCount + ' 个键' : scanInvalidated ? '扫描已中断，请重新扫描' : scanError ? '扫描失败 · 已加载 ' + keys.length + ' 个键' : (scanComplete ? '扫描完成 · ' : '已加载 ') + keys.length + ' 个键' }}</span>
+              </TooltipHint>
               <RedisIconButton v-if="scanPending" label="停止加载" :disabled="scanStopRequested" @click="scanStopRequested = true"><Square /></RedisIconButton>
               <RedisIconButton v-else-if="scanInvalidated" label="重新扫描" :disabled="!connected || dbPending" @click="loadKeys(true, scanAllMode, true)"><RefreshCw /></RedisIconButton>
-              <RedisIconButton v-else-if="!scanComplete" label="加载全部" :disabled="!connected || dbPending" @click="loadKeys(false, true)"><Download /></RedisIconButton>
+              <RedisIconButton v-else-if="!scanComplete" :label="pattern || kind ? '继续搜索' : '加载全部'" :disabled="!connected || dbPending" @click="loadKeys(false, true)"><Download /></RedisIconButton>
             </footer>
           </section>
           </template>
@@ -1478,14 +1517,27 @@ function focusKeys(event) {
                 <Input v-if="draft?.renameInput != null" ref="renameInput" v-model="draft.renameInput" aria-label="重命名键"
                   class="min-w-0 flex-1 font-mono" autocomplete="off" :disabled="saving" :aria-invalid="!!editedName?.error"
                   @keydown.enter.prevent="saveDraft()" @keydown.esc.prevent="discardDraft" />
-                <h3 v-else :title="keyLabel" class="redis-key-title line-clamp-2 min-w-0 flex-1 break-all font-mono font-semibold leading-6">{{ keyLabel }}</h3>
-                <RedisIconButton label="复制键名" @click="copyKey"><Copy /></RedisIconButton>
-                <RedisIconButton label="关闭键详情" data-close-key :disabled="saving || dbPending || !!task" @click="closeKey"><X /></RedisIconButton>
+                <TooltipHint v-else :text="keyLabel" side="bottom" align="start">
+                  <h3 class="redis-key-title line-clamp-2 min-w-0 flex-1 break-all font-mono font-semibold leading-6">{{ keyLabel }}</h3>
+                </TooltipHint>
+                <RedisIconButton label="刷新当前键" variant="ghost" :disabled="!connected || detailPending || saving || moving || dbPending || !!task && !entryTask" @click="refreshDetail"><RefreshCw /></RedisIconButton>
+                <DropdownMenu align="end" hint="键操作" @close-auto-focus="event => { if (draft) event.preventDefault() }">
+                  <template #trigger>
+                    <Button variant="ghost" size="icon-lg" aria-label="键操作" :disabled="saving || dbPending"><Ellipsis /></Button>
+                  </template>
+                  <DropdownMenuItem @select="copyKey"><Copy />复制键名</DropdownMenuItem>
+                  <template v-if="editableRedisType.has(detail?.kind)">
+                    <DropdownMenuItem :disabled="!editable || !!draft || structuredDirty" @select="openRename"><TextCursorInput />重命名键</DropdownMenuItem>
+                    <DropdownMenuItem :disabled="!editable || !!draft || structuredDirty" @select="openTtlEditor"><Timer />修改 TTL</DropdownMenuItem>
+                    <DropdownMenuItem variant="destructive" :disabled="!editable || !!draft || structuredDirty" @select="confirmDelete()"><Trash2 />删除键</DropdownMenuItem>
+                  </template>
+                </DropdownMenu>
+                <RedisIconButton label="关闭键详情" variant="ghost" data-close-key :disabled="saving || dbPending || !!task" @click="closeKey"><X /></RedisIconButton>
               </div>
               <div v-if="detail" class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
                 <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <RedisTypeBadge :kind="detail.kind" />
-                  <div v-if="draft" class="flex items-center gap-1.5">
+                  <div v-if="draft && draft.action !== 'string'" class="flex items-center gap-1.5">
                     <Label :for="'redis-edit-ttl-' + session.id">TTL</Label>
                     <TooltipHint text="单位秒，-1 或留空设为永久">
                       <Input ref="ttlEditor" :id="'redis-edit-ttl-' + session.id" v-model="draft.ttlInput" class="!h-7 !w-20 font-mono" type="text"
@@ -1501,45 +1553,58 @@ function focusKeys(event) {
                     {{ detail.value ? detail.value.length + ' B' : detail.size + ' 项' }}
                   </Badge>
                 </div>
-                <div class="ml-auto flex flex-wrap items-center justify-end gap-1.5" role="group" aria-label="键操作">
-                  <template v-if="draft">
-                    <RedisIconButton label="取消" :disabled="saving" @click="discardDraft"><X /></RedisIconButton>
-                    <RedisIconButton variant="default" :label="saving ? '保存中…' : '保存修改'"
-                      :disabled="!dirty || saving || !connected || writeBlocked || !!draftError" @click="saveDraft()"><Check /></RedisIconButton>
-                  </template>
-                  <template v-else>
-                    <RedisIconButton v-if="detail.kind === 'string' && canEditString" label="编辑值" :disabled="!editable" @click="openStringEditor"><Pencil /></RedisIconButton>
-                    <RedisIconButton v-else-if="detail.kind !== 'string' && editableRedisType.has(detail.kind)"
-                      :label="detail.kind === 'hash' ? '新增字段' : '新增成员'" :disabled="!entryEditable" @click="showEntry('add')"><Plus /></RedisIconButton>
-                    <template v-if="editableRedisType.has(detail.kind)">
-                      <RedisIconButton label="修改 TTL" :disabled="!editable" @click="openTtlEditor"><Timer /></RedisIconButton>
-                      <RedisIconButton label="重命名" :disabled="!editable" @click="openRename"><TextCursorInput /></RedisIconButton>
-                      <RedisIconButton label="删除键" variant="destructive" :disabled="!editable" @click="confirmDelete()"><Trash2 /></RedisIconButton>
-                    </template>
-                  </template>
+                <div v-if="draft && draft.action !== 'string'" class="ml-auto flex flex-wrap items-center justify-end gap-1.5" role="group" aria-label="键修改">
+                  <Button size="sm" variant="outline" :disabled="saving" @click="discardDraft">取消</Button>
+                  <Button size="sm" :disabled="!dirty || !canWrite || !detailReady || !!draftError" @click="saveDraft()">{{ saving ? '保存中…' : '保存修改' }}</Button>
                 </div>
               </div>
-              <p v-if="draftError" class="mt-1 text-xs text-destructive" role="alert">{{ draftError }}</p>
+              <p v-if="draftError && draft?.action !== 'string'" class="mt-1 text-xs text-destructive" role="alert">{{ draftError }}</p>
             </header>
             <div v-show="!task || entryTask" class="redis-detail-workspace min-h-0 flex-1" :class="{ 'has-entry-pane': !!entryTask }">
             <div ref="detailViewport" class="redis-detail-viewport min-h-0 min-w-0 overflow-auto p-3"
               @scroll.passive="event => { if (event.currentTarget.clientHeight) detailScrollTop = event.currentTarget.scrollTop; }"
-              :class="detail?.value && draft?.action !== 'string' ? 'flex flex-col' : ''">
+              :class="detail?.value && !advancedView && draft?.action !== 'string' ? 'flex flex-col' : ''">
               <p v-if="selectionOutsideFilter" class="mb-2 text-xs text-muted-foreground">当前键不在已加载的筛选结果中。</p>
+              <p v-if="selected && detailError" role="alert" class="mb-2 text-xs text-destructive">{{ detailError }}<template v-if="detail"> · 显示上次读取结果，请刷新当前键</template></p>
+              <p v-else-if="selected && detail && !detailReady && !detailPending" class="mb-2 text-xs text-muted-foreground">连接已变化，请刷新当前键。</p>
+              <div v-if="advancedView && detail && !draft" class="mb-3 flex items-center justify-between gap-2">
+                <span class="font-semibold">{{ advancedView === 'bitmap' ? 'Bitmap 解析' : advancedView === 'hyperloglog' ? 'HyperLogLog 解析' : 'Geo 坐标解析' }}</span>
+                <Button size="sm" variant="outline" @click="advancedView = ''">返回{{ detail.kind === 'string' ? '值' : '成员' }}</Button>
+              </div>
               <RedisStructuredValue v-if="selected && (structuredDraft || detail && structured && !draft && detail.ttlMs !== -2)"
                 :key="selected.base64 + ':' + db + ':' + structuredRevision" class="mb-3"
                 :selected-key="selected.base64" :kind="structuredDraft ? 'json' : detail.kind" :generation="session.generation" :request="request"
-                v-model:draft="structuredDraft" :save-json="saveJson" :connected="connected" :writable="canWrite && !task" />
+                :optional-view="advancedView" :refresh-token="structuredRefresh"
+                v-model:draft="structuredDraft" :save-json="saveJson" :connected="connected" :writable="canWrite && detailReady && !detailPending && detail?.ttlMs !== -2 && !task" />
               <RedisConnectionOverview v-if="!selected" :session="session" :database="db" :databases="databases"
                 :report="info.status" :pending="infoPending" :error="info.statusError" :updated-at="info.statusUpdatedAt" />
-              <p v-else-if="!detail" class="text-xs text-muted-foreground">{{ detailPending ? '正在读取键…' : '选择一个键查看详情。' }}</p>
-              <template v-else-if="detail.value">
+              <p v-else-if="!detail && !detailError" class="text-xs text-muted-foreground">{{ detailPending ? '正在读取键…' : '选择一个键查看详情。' }}</p>
+              <template v-else-if="detail?.value && !advancedView">
                 <div v-if="draft?.action === 'string'" ref="stringEditor">
+                  <div class="mb-2 flex items-center justify-between gap-2">
+                    <span class="font-semibold">编辑值</span>
+                    <div class="flex gap-1.5">
+                      <Button size="sm" variant="outline" :disabled="saving" @click="discardDraft">取消</Button>
+                      <Button size="sm" :disabled="!dirty || !canWrite || !detailReady || !!draftError" @click="saveDraft()">{{ saving ? '保存中…' : '保存值' }}</Button>
+                    </div>
+                  </div>
                   <RedisStringEditor v-model="draft.stringInput" :result="editedString" :disabled="saving" />
                 </div>
-                <RedisValueView v-else v-model="valueMode" :value="detail.value" hide-size fill />
+                <RedisValueView v-else v-model="valueMode" :value="detail.value" hide-size fill>
+                  <template #actions>
+                    <RedisAdvancedViewMenu v-model="advancedView" kind="string" :disabled="!detailReady || !connected || !!draft || !!task" />
+                    <Button v-if="canEditString" size="sm" :disabled="!editable || !!draft" @click="openStringEditor"><Pencil />编辑值</Button>
+                  </template>
+                </RedisValueView>
               </template>
-              <template v-else-if="editableRedisType.has(detail.kind)">
+              <template v-else-if="detail && editableRedisType.has(detail.kind) && !advancedView">
+                <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-semibold">{{ detail.kind === 'hash' ? '字段' : detail.kind === 'list' ? '元素' : '成员' }}</span>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <RedisAdvancedViewMenu v-model="advancedView" :kind="detail.kind" :disabled="!detailReady || !connected || !!draft || !!task" />
+                    <Button size="sm" :disabled="!entryEditable" @click="showEntry('add')"><Plus />{{ detail.kind === 'hash' ? '新增字段' : detail.kind === 'list' ? '新增元素' : '新增成员' }}</Button>
+                  </div>
+                </div>
                 <form v-if="memberSearchable && !draft" class="mb-2 flex gap-2" @submit.prevent="findMembers">
                   <Input v-model="memberInput" :maxlength="1024" size="sm" aria-label="查找集合成员"
                     :placeholder="detail.kind === 'hash' ? '字段模式，例如 user:*' : '成员模式，例如 user:*'" :disabled="!connected || !!entryTask" />
@@ -1553,32 +1618,37 @@ function focusKeys(event) {
                   </TableRow></TableHeader>
                   <TableBody>
                     <TableRow v-for="(row, index) in detail.entries" :key="String(entrySignature(row)) + ':' + index" :data-list-index="row.index"
-                      :class="{ 'bg-muted/30': index % 2 !== 0 }" :data-state="entryRow === row ? 'selected' : undefined">
+                      :class="{ 'bg-muted/30': index % 2 !== 0, 'cursor-pointer': entryAvailable }" :data-state="entryRow === row ? 'selected' : undefined"
+                      :tabindex="entryAvailable ? 0 : undefined" @click="showEntry('view', row)"
+                      @keydown.enter.self.prevent="showEntry('view', row)" @keydown.space.self.prevent="showEntry('view', row)">
                       <TableCell v-if="detail.kind === 'hash'" class="max-w-40">
                         <code class="block truncate">{{ byteLabel(row.field) }}</code>
                       </TableCell>
                       <TableCell v-else-if="detail.kind === 'list'">{{ row.index }}</TableCell>
                       <TableCell class="max-w-48"><code class="block truncate">{{ byteLabel(row.value) }}</code></TableCell>
                       <TableCell v-if="detail.kind === 'zset'">{{ row.score }}</TableCell>
-                      <TableCell class="redis-member-actions">
-                        <div class="flex justify-end gap-1">
-                          <RedisIconButton label="查看成员" :disabled="!entryAvailable" @click="showEntry('view', row)"><Eye /></RedisIconButton>
-                          <RedisIconButton label="编辑成员" :disabled="!canChangeEntry(row, true)" @click="showEntry('update', row)"><Pencil /></RedisIconButton>
-                          <template v-if="detail.kind === 'list'">
-                            <RedisIconButton label="上移一位" data-list-move="-1" :disabled="!canMoveEntry(row, -1)" @click="moveEntry(row, -1)"><ArrowUp /></RedisIconButton>
-                            <RedisIconButton label="下移一位" data-list-move="1" :disabled="!canMoveEntry(row, 1)" @click="moveEntry(row, 1)"><ArrowDown /></RedisIconButton>
+                      <TableCell class="redis-member-actions" @click.stop>
+                        <DropdownMenu align="end" hint="成员操作" @close-auto-focus="event => { if (task) event.preventDefault() }">
+                          <template #trigger>
+                            <Button variant="ghost" size="icon-sm" data-member-menu aria-label="成员操作" :disabled="!entryAvailable"><Ellipsis /></Button>
                           </template>
-                          <RedisIconButton label="删除成员" variant="destructive" :disabled="!canChangeEntry(row)" @click="confirmDelete(row)"><Trash2 /></RedisIconButton>
-                        </div>
+                          <DropdownMenuItem :disabled="!entryAvailable" @select="showEntry('view', row)"><Eye />查看{{ detail.kind === 'hash' ? '字段' : '成员' }}</DropdownMenuItem>
+                          <DropdownMenuItem :disabled="!canChangeEntry(row, true)" @select="showEntry('update', row)"><Pencil />编辑{{ detail.kind === 'hash' ? '字段' : '成员' }}</DropdownMenuItem>
+                          <template v-if="detail.kind === 'list'">
+                            <DropdownMenuItem :disabled="!canMoveEntry(row, -1)" @select="moveEntry(row, -1)"><ArrowUp />上移一位</DropdownMenuItem>
+                            <DropdownMenuItem :disabled="!canMoveEntry(row, 1)" @select="moveEntry(row, 1)"><ArrowDown />下移一位</DropdownMenuItem>
+                          </template>
+                          <DropdownMenuItem variant="destructive" :disabled="!canChangeEntry(row)" @select="confirmDelete(row)"><Trash2 />删除{{ detail.kind === 'hash' ? '字段' : '成员' }}</DropdownMenuItem>
+                        </DropdownMenu>
                       </TableCell>
                     </TableRow>
                   </TableBody>
                 </Table>
                 <p v-if="memberPattern && !detail.entries.length && detail.nextCursor === '0'" class="py-2 text-xs text-muted-foreground">未找到匹配成员。</p>
                 <RedisIconButton v-if="detail.nextCursor !== '0' && detail.entries.length < displayLimit" :label="memberPattern ? '继续查找成员' : '加载更多成员'"
-                  :disabled="detailPending || !!task" @click="loadDetail(false)"><Download /></RedisIconButton>
+                  :disabled="detailPending || !detailReady || !!task" @click="loadDetail(false)"><Download /></RedisIconButton>
               </template>
-              <p v-else-if="!structured" class="text-xs text-muted-foreground">当前键类型为 {{ detail.kind }}，可查看类型和 TTL。</p>
+              <p v-else-if="detail && !structured" class="text-xs text-muted-foreground">当前键类型为 {{ detail.kind }}，可查看类型和 TTL。</p>
             </div>
             <aside v-if="entryTask" ref="entryPane" class="redis-entry-pane min-h-0 min-w-0 overflow-auto border-l border-border bg-background p-3"
               aria-label="成员操作区" @keydown.esc.stop="!saving && closeTask()">
@@ -1592,12 +1662,22 @@ function focusKeys(event) {
                 <p v-else-if="entryTask.kind === 'zset'" class="text-muted-foreground">分数 {{ entryTask.row.score }}</p>
                 <RedisValueView :value="entryTask.row.value" :label="entryTask.kind === 'hash' ? '值' : '成员'" />
               </div>
-              <RedisEntryEditor v-else :entry="entryTask" :busy="saving" :save-disabled="taskSubmitDisabled"
-                @update-field="updateEntryField" @save="submitTask" @cancel="closeTask()" />
+              <template v-else>
+                <p v-if="entryTask.generation !== session.generation" class="mb-2 text-xs text-destructive" role="status">连接已变化，请关闭此操作并重新打开成员。</p>
+                <RedisEntryEditor :entry="entryTask" :busy="saving" :save-disabled="entrySubmitDisabled"
+                  @update-field="updateEntryField" @save="submitEntryTask" @cancel="closeTask()" />
+              </template>
             </aside>
             </div>
             <section v-if="task && !entryTask" ref="taskRef" class="flex min-h-0 flex-1 flex-col" :aria-label="task.title">
-              <header class="shrink-0 border-b border-border px-3 py-2.5">
+              <header v-if="task.type === 'create'" class="flex shrink-0 items-start justify-between gap-2 border-b border-border px-3 py-2.5">
+                <div class="min-w-0">
+                  <h3 class="font-semibold">新建键</h3>
+                  <p class="mt-1 break-all text-xs text-muted-foreground">{{ targetLabel }}</p>
+                </div>
+                <RedisIconButton label="关闭新建键" variant="ghost" :disabled="saving" @click="closeTask()"><X /></RedisIconButton>
+              </header>
+              <header v-else class="shrink-0 border-b border-border px-3 py-2.5">
                 <h3 class="font-semibold">{{ task.title }}</h3>
                 <p class="mt-1 break-all text-xs text-muted-foreground">
                   {{ targetLabel }}<template v-if="task.keyLabel && task.type === 'unsaved'"> · <code>{{ task.keyLabel }}</code></template>
@@ -1614,12 +1694,13 @@ function focusKeys(event) {
                       <RedisIconButton label="放弃修改" variant="destructive" :disabled="saving" @click="discardDraft(); resolveGuard(true)"><Trash2 /></RedisIconButton>
                       <RedisIconButton label="保存并继续" variant="default" :disabled="saving || !connected || writeBlocked || !!draftError" @click="saveAndContinue"><Check /></RedisIconButton>
                     </template>
-                    <RedisIconButton v-else-if="task.type === 'create'" type="submit"
-                      :form="'redis-task-form-' + session.id" label="创建" variant="default" :disabled="taskSubmitDisabled"><Check /></RedisIconButton>
                   </template>
                 </div>
               </header>
-              <form :id="'redis-task-form-' + session.id" class="min-h-0 flex-1 overflow-auto" autocomplete="off" @submit.prevent="submitTask">
+              <RedisCreateKeyForm v-if="task.type === 'create'" v-model="task.createDraft" :id="'redis-create-' + session.id"
+                :writable="canWrite" :busy="saving" :stale="task.db !== db || task.generation !== session.generation"
+                @submit="submitCreate" @cancel="closeTask()" />
+              <div v-else class="min-h-0 flex-1 overflow-auto">
                 <div class="p-3">
                   <div class="grid max-w-xl gap-3">
                     <template v-if="task.type === 'verify'">
@@ -1656,45 +1737,9 @@ function focusKeys(event) {
                       <p class="text-xs">继续前，可以保存或放弃当前键的修改。</p>
                       <p v-if="draftError" class="text-xs text-destructive">{{ draftError }}</p>
                     </template>
-                    <template v-else-if="task.type === 'create'">
-                        <div class="redis-task-field">
-                          <Label :for="'redis-task-key-' + session.id">键名</Label>
-                          <Input :id="'redis-task-key-' + session.id" v-model="task.key" type="text" autocomplete="off" data-initial-focus :disabled="saving" />
-                        </div>
-                        <div class="redis-task-field">
-                          <Label :for="'redis-task-kind-' + session.id">类型</Label>
-                          <SettingsSelect item-class="text-sm" :id="'redis-task-kind-' + session.id" v-model="task.kind" :options="kinds" :disabled="saving">
-                            <template #option="{ option }"><RedisTypeBadge :kind="option.value" /></template>
-                          </SettingsSelect>
-                        </div>
-                        <div class="redis-task-field">
-                          <Label :for="'redis-create-ttl-' + session.id">TTL（秒）</Label>
-                          <div class="grid gap-1">
-                            <Input :id="'redis-create-ttl-' + session.id" v-model="task.ttlInput" type="text" inputmode="text" autocomplete="off"
-                              placeholder="-1" :disabled="saving" :aria-invalid="!!newTtl?.error" :aria-describedby="'redis-create-ttl-hint-' + session.id" />
-                            <p :id="'redis-create-ttl-hint-' + session.id" class="text-xs text-muted-foreground">-1 或留空设为永久</p>
-                            <p v-if="newTtl?.error" class="text-xs text-destructive" role="alert">{{ newTtl.error }}</p>
-                          </div>
-                        </div>
-                      <RedisStringEditor v-if="newString" v-model="task.stringInput" :result="newString" :disabled="saving" />
-                      <template v-else>
-                        <div v-if="task.kind === 'hash'" class="redis-task-field">
-                          <Label :for="'redis-task-field-' + session.id">字段名</Label>
-                          <Input :id="'redis-task-field-' + session.id" v-model="task.field" type="text" autocomplete="off" :disabled="saving" />
-                        </div>
-                        <div class="redis-task-field">
-                          <Label :for="'redis-task-value-' + session.id">{{ task.kind === 'hash' ? '值' : task.kind === 'list' ? '元素' : '成员' }}</Label>
-                          <Textarea :id="'redis-task-value-' + session.id" v-model="task.value" :rows="3" :disabled="saving" />
-                        </div>
-                        <div v-if="task.kind === 'zset'" class="redis-task-field">
-                          <Label :for="'redis-task-score-' + session.id">分数</Label>
-                          <Input :id="'redis-task-score-' + session.id" v-model="task.score" type="text" inputmode="decimal" autocomplete="off" :disabled="saving" />
-                        </div>
-                      </template>
-                    </template>
                   </div>
                 </div>
-              </form>
+              </div>
             </section>
           </section>
         </RedisSplitPane>
@@ -1823,13 +1868,6 @@ function focusKeys(event) {
 .redis-panel :deep(.redis-info-table thead tr),
 .redis-panel :deep(.redis-info-table tbody tr) { border-bottom: 0; }
 .redis-panel :deep(.redis-info-table tbody tr.redis-info-category) { border-bottom: 1px solid hsl(var(--border)); }
-.redis-task-field {
-  display: grid;
-  grid-template-columns: minmax(5.5rem, max-content) minmax(0, 1fr);
-  align-items: start;
-  column-gap: 0.75rem;
-}
-.redis-task-field > :first-child { padding-top: 0.5rem; }
 @container redis-key-detail (max-width: 660px) {
   .redis-detail-workspace.has-entry-pane { grid-template-columns: minmax(0, 1fr); }
   .redis-detail-workspace.has-entry-pane .redis-detail-viewport { visibility: hidden; }
