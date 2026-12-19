@@ -1831,7 +1831,7 @@ function focusKeys(event) {
 
 <style scoped>
 .redis-panel {
-  --redis-body-size: 14px;
+  --redis-body-size: var(--app-font-body-size);
   container-type: inline-size;
   font-size: var(--redis-body-size);
 }
@@ -1842,7 +1842,7 @@ function focusKeys(event) {
 .redis-panel :deep([data-slot="tabs-trigger"]),
 .redis-panel :deep([data-slot="select-trigger"]),
 .redis-panel :deep(:is(button, input)[data-slot="tooltip-trigger"]),
-.redis-panel :deep([data-slot="table"]) { font-size: var(--redis-body-size); }
+.redis-panel :deep([data-slot="table"]) { font-size: var(--redis-body-size); line-height: var(--app-line-height-ui); }
 .redis-key-title,
 .redis-data-page :deep(.text-xs) { font-size: var(--redis-body-size); }
 .redis-data-page :deep(.redis-type-filter) {
@@ -1876,5 +1876,6 @@ function focusKeys(event) {
 @container (max-width: 420px) {
   .redis-toolbar { gap: 0.25rem; padding-left: 0.25rem; }
   .redis-db-select { width: 5rem !important; }
+  .redis-toolbar { flex-wrap: wrap; }
 }
 </style>

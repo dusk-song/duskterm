@@ -1,6 +1,7 @@
 <script setup>
 import { useTheme } from '@/composables/useTheme';
 import { TooltipHint } from '@/components/ui/tooltip';
+import { getSystemMonoFontFamily } from '@/utils/terminalTheme';
 import ace from 'ace-builds';
 import 'ace-builds/src-noconflict/theme-github';
 import 'ace-builds/src-noconflict/theme-tomorrow_night_bright';
@@ -519,7 +520,7 @@ onMounted(async () => {
     theme: aceTheme(),
     readOnly: props.readonly,
     fontSize: 14,
-    fontFamily: "'Maple Mono', 'Microsoft YaHei Mono', 'SimSun', monospace",
+    fontFamily: getSystemMonoFontFamily(),
     tabSize: 2,
     useSoftTabs: true,
     wrap: false,
@@ -830,7 +831,7 @@ watch(() => props.readonly, (readonly) => {
   color: var(--app-text-muted, #aba296);
   font-size: 12px;
   font-family: var(--app-font-family);
-  line-height: 1;
+  line-height: var(--app-line-height-ui);
   cursor: pointer;
 }
 

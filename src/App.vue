@@ -355,6 +355,9 @@ const workspaceGridGap = 2;
 const workspaceGridPaddingX = 8;
 const leftColumnMinWidth = 280;
 const rightColumnMinWidth = 320;
+const compactLeftMinWidth = 180;
+const compactMainMinWidth = 240;
+const compactToolMinWidth = 220;
 const toolPanelMinWidth = ref(360);
 
 let _measureWorkspaceRaf = null;
@@ -588,7 +591,7 @@ const workspaceGridStyle = computed(() => {
   if (!hasLeft && !hasRight) {
     return {
       gridTemplateColumns: 'minmax(0, 1fr)',
-      gridTemplateRows: '1fr'
+      gridTemplateRows: 'minmax(0, 1fr)'
     };
   }
 
@@ -596,20 +599,20 @@ const workspaceGridStyle = computed(() => {
     const proportionalColumns = [];
     if (hasLeft) {
       proportionalColumns.push(
-        `minmax(0, var(--drag-left-width, ${widthState.leftWidth}fr))`,
+        `minmax(${compactLeftMinWidth}px, var(--drag-left-width, ${widthState.leftWidth}fr))`,
         `${workspaceSeparatorSize}px`
       );
     }
-    proportionalColumns.push(`minmax(0, ${rightColumnMinWidth}fr)`);
+    proportionalColumns.push(`minmax(${compactMainMinWidth}px, ${rightColumnMinWidth}fr)`);
     if (hasRight) {
       proportionalColumns.push(
         `${workspaceSeparatorSize}px`,
-        `minmax(0, var(--drag-tool-width, ${widthState.toolWidth}fr))`
+        `minmax(${compactToolMinWidth}px, var(--drag-tool-width, ${widthState.toolWidth}fr))`
       );
     }
     return {
       gridTemplateColumns: proportionalColumns.join(' '),
-      gridTemplateRows: '1fr'
+      gridTemplateRows: 'minmax(0, 1fr)'
     };
   }
 
@@ -645,7 +648,7 @@ const workspaceGridStyle = computed(() => {
 
   return {
     gridTemplateColumns: columns.join(' '),
-    gridTemplateRows: '1fr'
+    gridTemplateRows: 'minmax(0, 1fr)'
   };
 });
 
@@ -1357,7 +1360,7 @@ useWindowInteraction({ onResize: measureWorkspace });
 </script>
 
 <template>
-  <TooltipProvider :delay-duration="200">
+  <TooltipProvider>
     <ConfirmDialog />
 
     <!-- Hostkey fingerprint confirmation (declarative, not imperative confirm) -->
@@ -1553,6 +1556,8 @@ useWindowInteraction({ onResize: measureWorkspace });
   padding: 12px;
   box-sizing: border-box;
   align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
   background: var(--app-workspace-bg);
   box-shadow: inset 0 0 0 1px var(--app-workspace-gap);
   contain: layout style;

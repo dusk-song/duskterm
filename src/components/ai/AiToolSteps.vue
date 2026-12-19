@@ -7,6 +7,7 @@ import { useCommandKnowledgeStore } from '@/stores/commandKnowledge';
 import { findMatchedCommandInPayload } from '@/utils/sensitiveCommand';
 import { aiToolStepName } from '@/utils/ai';
 import { Button } from '@/components/ui/button';
+import TooltipHint from '@/components/ui/tooltip/TooltipHint.vue';
 import { toast } from '@/composables/useToast';
 const props = defineProps({ tools: { type: Array, default: () => [] }, requestId: String, messageId: String });
 const ssh = useSshStore();
@@ -69,11 +70,15 @@ function resultText(text) {
     <details v-for="(tool, index) in tools" :key="tool.callId" class="tool-step" :open="stepOpen(tool)" :data-ai-approval-id="needsApproval(tool) ? tool.approvalId : undefined">
       <summary @click.prevent="!needsApproval(tool) && stepChoices.set(tool.callId, !stepOpen(tool))"><span :class="{ running: tool.status === 'running' }">{{ index + 1 }} · {{ aiToolStepName(tool) }}</span><span>{{ tool.approvalMode === 'automatic' ? '自动执行 · ' : '' }}{{ stepStatus(tool) }}</span></summary>
       <div v-if="stepOpen(tool)" class="tool-details">
-        <p :title="tool.target">目标：{{ isCmd(tool) ? '本机 Windows CMD' : ssh.getSession(tool.target)?.name || tool.target }}</p>
+        <TooltipHint :text="tool.target">
+          <p>目标：{{ isCmd(tool) ? '本机 Windows CMD' : ssh.getSession(tool.target)?.name || tool.target }}</p>
+        </TooltipHint>
         <template v-if="isExec(tool)">
           <p>{{ isCmd(tool) ? '执行目录' : '请求目录' }}：{{ tool.root }} · {{ skillFor(tool)?.interpreter || (isCmd(tool) ? 'cmd.exe' : '/bin/sh') }} · 非交互 · 最长 {{ timeoutSecs(tool) }} 秒</p>
           <template v-if="skillFor(tool)">
-            <p :title="skillFor(tool).revision">Skill @{{ skillFor(tool).id }} · {{ skillFor(tool).version }} · {{ skillFor(tool).revision.slice(0, 12) }}</p>
+            <TooltipHint :text="skillFor(tool).revision">
+              <p>Skill @{{ skillFor(tool).id }} · {{ skillFor(tool).version }} · {{ skillFor(tool).revision.slice(0, 12) }}</p>
+            </TooltipHint>
             <p>固定入口：{{ skillFor(tool).script }}</p>
             <pre v-if="Object.keys(tool.arguments.parameters || {}).length" aria-label="脚本参数">{{ JSON.stringify(tool.arguments.parameters, null, 2) }}</pre>
           </template>

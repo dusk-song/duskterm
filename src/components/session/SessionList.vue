@@ -657,8 +657,7 @@ const handleImportSessions = async () => {
       <div class="search-bar">
         <Input v-model="searchKeyword" placeholder="搜索会话、主机、分组…" aria-label="搜索会话" size="sm" class="session-search-input" />
       </div>
-      <div v-if="localShellButtons.length" class="local-shell-launcher"
-        :style="{ '--local-shell-button-count': localShellButtons.length }">
+      <div v-if="localShellButtons.length" class="local-shell-launcher">
         <button v-for="profile in localShellButtons" :key="profile.id" type="button"
           class="local-shell-button" :disabled="Boolean(openingLocalProfileId)"
           @click="openLocalShell(profile)">
@@ -697,7 +696,7 @@ const handleImportSessions = async () => {
                   <span v-if="editingNodeKey === item.key" @click.stop class="flex-1 min-w-0">
                     <Input ref="renameInputRef" v-model="editingName" @blur="confirmRename"
                       @keydown.enter="confirmRename" @keydown.esc="cancelRename" size="sm"
-                      style="width: 120px; height: 22px; font-size: 13px" />
+                      class="w-full max-w-[180px]" />
                   </span>
                   <span v-else class="tree-node-title flex-1 min-w-0">
                     <template v-if="typeof item.title === 'string'">
@@ -758,7 +757,7 @@ const handleImportSessions = async () => {
 </template>
 
 <style scoped>
-.session-heading { display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px; border-bottom: 1px solid var(--app-panel-divider); }
+.session-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px; border-bottom: 1px solid var(--app-panel-divider); }
 .session-heading strong { font-size: 13px; }
 .tree-row[aria-selected="true"] { background: var(--app-selection-bg); box-shadow: inset 2px 0 var(--color-primary); }
 .session-tree-viewport:focus-visible { outline: 1px solid var(--app-focus-border); outline-offset: -1px; }
@@ -794,7 +793,7 @@ const handleImportSessions = async () => {
 
 .search-bar :deep(.session-search-input) {
   flex: 1 1 140px;
-  min-width: 120px;
+  min-width: 0;
   height: 30px;
   border-radius: 8px;
   font-size: 13px;
@@ -808,7 +807,7 @@ const handleImportSessions = async () => {
 .search-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
   /* 固定到右侧 */
   margin-left: auto;
@@ -816,7 +815,7 @@ const handleImportSessions = async () => {
 
 .local-shell-launcher {
   display: grid;
-  grid-template-columns: repeat(var(--local-shell-button-count), minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr));
   gap: 6px;
   padding: 0 8px 6px;
   white-space: nowrap;

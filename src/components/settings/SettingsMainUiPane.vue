@@ -716,7 +716,7 @@ onBeforeUnmount(() => {
 .background-recent-thumb { display: flex; width: 100%; aspect-ratio: 16 / 9; align-items: center; justify-content: center; overflow: hidden; border-radius: 5px; background: color-mix(in srgb, var(--app-bg-dialog) 82%, #000); background-position: center; background-size: cover; }
 .background-recent-thumb svg { width: 22px; height: 22px; }
 .background-recent-name { display: block; padding: 4px 2px 1px; overflow: hidden; color: var(--app-text); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
-.background-media-badge { position: absolute; top: 8px; right: 8px; padding: 1px 5px; border-radius: 999px; background: rgba(0, 0, 0, 0.68); color: #fff; font-size: 9px; line-height: 15px; }
+.background-media-badge { position: absolute; top: 8px; right: 8px; padding: 1px 5px; border-radius: 999px; background: rgba(0, 0, 0, 0.68); color: #fff; font-size: 11px; line-height: 16px; }
 .background-actions { gap: 8px; }
 .background-file { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--app-text-muted); font-size: 12px; }
 .background-select { width: 140px; }
@@ -880,7 +880,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   font-size: 13px;
   font-weight: 600;
-  line-height: 1.15;
+  line-height: var(--app-line-height-ui);
 }
 
 .pet-asset-nav-state {

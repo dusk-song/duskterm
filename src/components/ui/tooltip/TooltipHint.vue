@@ -10,7 +10,7 @@ const props = defineProps({
   side: { type: String, default: 'top' },
   align: { type: String, default: 'center' },
   sideOffset: { type: Number, default: 8 },
-  delayDuration: { type: Number, default: 200 },
+  delayDuration: { type: Number, default: undefined },
 });
 
 const content = computed(() => String(props.text ?? '').trim());

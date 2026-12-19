@@ -8,6 +8,7 @@ import {
   getSessionSourceKey,
 } from '@/utils/sessionOverview';
 import DuskDock from './DuskDock.vue';
+import TooltipHint from '@/components/ui/tooltip/TooltipHint.vue';
 
 const sshStore = useSshStore();
 const { visibleSessions: sessions, activeKey } = useTerminalPanels(sshStore);
@@ -38,7 +39,9 @@ const stateClass = (session) => ({
     <DuskDock interactive class="session-current">
       <span class="session-center session-drag-region">
         <span class="session-state" :class="active ? stateClass(active) : null" />
-        <span class="session-identity" :title="sessionDisplayName">{{ sessionDisplayName }}</span>
+        <TooltipHint :text="sessionDisplayName" side="bottom">
+          <span class="session-identity">{{ sessionDisplayName }}</span>
+        </TooltipHint>
       </span>
     </DuskDock>
   </div>

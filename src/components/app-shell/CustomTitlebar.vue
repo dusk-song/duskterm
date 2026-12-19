@@ -256,6 +256,9 @@ onUnmounted(() => {
   .app-icon { display: none; }
   .tb-menu-item { padding: 0 4px; }
 }
+@media (max-width: 500px) {
+  .titlebar-center { display: none; }
+}
 </style>
 
 <style>

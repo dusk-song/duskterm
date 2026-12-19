@@ -12,7 +12,7 @@ defineProps({
 
 <template>
   <TooltipHint :text="label">
-    <Button v-bind="$attrs" :type="type" :variant="variant" size="icon-lg"
+    <Button v-bind="$attrs" :type="type" :variant="variant" size="icon-sm"
       class="[&_svg:not([class*=size-])]:size-4" :aria-label="label">
       <slot />
     </Button>

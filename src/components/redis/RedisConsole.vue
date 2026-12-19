@@ -160,11 +160,13 @@ defineExpose({ focusCommand });
       <h3 class="mb-2 shrink-0 font-semibold">命令历史</h3>
       <div class="redis-console-history-list min-h-0 flex-1 overflow-auto">
         <p v-if="!state.history.length" class="py-2 text-muted-foreground">执行过的命令会显示在这里。</p>
-        <Button v-for="item in state.history" :key="item" type="button" variant="ghost" size="sm"
-          class="redis-console-history-row !block !h-auto min-h-11 w-full min-w-0 px-2 py-2 text-left !transition-none"
-          :title="item.length > 360 ? '点击回填完整命令' : undefined" @click="recallCommand(item)">
-          <code class="redis-console-history-item font-normal">{{ item.length > 360 ? item.slice(0, 360) + '…' : item }}</code>
-        </Button>
+        <TooltipHint v-for="item in state.history" :key="item" :text="item.length > 360 ? '点击回填完整命令' : ''">
+          <Button type="button" variant="ghost" size="sm"
+            class="redis-console-history-row !block !h-auto min-h-11 w-full min-w-0 px-2 py-2 text-left !transition-none"
+            @click="recallCommand(item)">
+            <code class="redis-console-history-item font-normal">{{ item.length > 360 ? item.slice(0, 360) + '…' : item }}</code>
+          </Button>
+        </TooltipHint>
       </div>
     </aside>
   </div>

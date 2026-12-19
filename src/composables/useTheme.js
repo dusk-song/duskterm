@@ -1,68 +1,37 @@
-import { useDark, useToggle } from '@vueuse/core';
-import { computed, ref } from 'vue';
+import { useColorMode } from '@vueuse/core';
+import { computed, watch } from 'vue';
 
-// ── Singleton — ensures only one useDark instance across the app ──
-const isDark = useDark({
+// One persisted mode controls the application, including teleported UI and xterm.
+const colorMode = useColorMode({
   selector: 'html',
   attribute: 'class',
-  valueDark: 'dark',
-  valueLight: '',
+  initialValue: 'auto',
+  emitAuto: true,
+  modes: { dark: 'dark', light: '' },
   storageKey: 'duskterm-theme',
 });
 
-const _rawToggle = useToggle(isDark);
+const theme = computed(() => colorMode.state.value === 'dark' ? 'dark' : 'light');
+const isDark = computed(() => theme.value === 'dark');
+const isFollowingSystem = computed(() => colorMode.store.value === 'auto');
 
-// Wrapped toggle that marks manual interaction
-const toggleTheme = () => {
-  _rawToggle();
-  isFollowingSystem.value = false;
-};
+watch(colorMode.store, (mode) => {
+  if (!['auto', 'light', 'dark'].includes(mode)) colorMode.value = 'auto';
+}, { immediate: true });
 
-// Track whether the user is following system preference
-const _stored = (() => { try { return localStorage.getItem('duskterm-theme'); } catch { return null; } })();
-const isFollowingSystem = ref(_stored === null);
+watch(isDark, (dark) => {
+  if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+  else document.documentElement.removeAttribute('data-theme');
+}, { immediate: true });
 
-// Sync legacy data-theme attribute for backward compat
-const _syncDataTheme = () => {
-  if (isDark.value) {
-    document.documentElement.setAttribute('data-theme', 'dark');
-  } else {
-    document.documentElement.removeAttribute('data-theme');
-  }
-};
+function setTheme(mode) {
+  if (mode === 'system') colorMode.value = 'auto';
+  else if (mode === 'light' || mode === 'dark') colorMode.value = mode;
+}
 
-// Watch for changes
-import { watch } from 'vue';
-watch(isDark, _syncDataTheme, { immediate: true });
+const toggleTheme = () => setTheme(isDark.value ? 'light' : 'dark');
+const followSystem = () => setTheme('system');
 
 export function useTheme() {
-  const theme = computed(() => isDark.value ? 'dark' : 'light');
-
-  const setTheme = (mode) => {
-    if (mode === 'dark') {
-      isDark.value = true;
-    } else if (mode === 'light') {
-      isDark.value = false;
-    } else if (mode === 'system') {
-      followSystem();
-      return;
-    }
-    isFollowingSystem.value = false;
-  };
-
-  const followSystem = () => {
-    try { localStorage.removeItem('duskterm-theme'); } catch { /* noop */ }
-    isFollowingSystem.value = true;
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    isDark.value = prefersDark;
-  };
-
-  return {
-    isDark,
-    theme,
-    toggleTheme,
-    setTheme,
-    followSystem,
-    isFollowingSystem,
-  };
+  return { isDark, theme, toggleTheme, setTheme, followSystem, isFollowingSystem };
 }

@@ -1,14 +1,34 @@
 .form-item {
-  @apply flex items-start min-h-8 mb-2;
+  @apply flex items-start gap-1 min-h-7 mb-2;
 }
 
 .form-item > label {
-  @apply w-[100px] shrink-0 min-h-8 pt-1.5 text-right pr-3 whitespace-nowrap text-[13px] font-normal text-[var(--app-text-muted)];
+  @apply w-[96px] shrink-0 min-h-7 py-1 text-right pr-2 text-[13px] font-normal text-[var(--app-text-muted)];
 }
 
 .form-item > input,
 .form-item > select,
 .form-item > textarea,
 .form-item > .form-item-control {
-  @apply flex-1 min-h-8;
+  @apply min-w-0;
+}
+
+.form-item > :is(input, select, [data-slot="select-trigger"]) {
+  flex: 0 1 280px;
+  max-width: 280px;
+}
+
+.form-item > textarea {
+  flex: 1;
+}
+
+.form-item > div {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+@media (max-width: 520px) {
+  .form-item > label {
+    @apply w-[76px];
+  }
 }

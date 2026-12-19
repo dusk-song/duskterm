@@ -6,7 +6,7 @@
 :root {
   /* ===== Typography ===== */
   --font-sans: system-ui, 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
-  --font-mono-system: 'Cascadia Mono', Consolas, Menlo, 'DejaVu Sans Mono', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans Mono CJK SC', 'Maple Mono', monospace;
+  --font-mono-system: 'Cascadia Mono', Consolas, Menlo, 'DejaVu Sans Mono', 'Sarasa Mono SC', 'Microsoft YaHei Mono', 'Noto Sans Mono CJK SC', 'Microsoft YaHei', 'PingFang SC', monospace;
   --font-mono: var(--font-mono-system);
   --font-size-base: 0.8125rem;
   /* 13px */
@@ -17,7 +17,7 @@
 
   /* ===== Legacy font ===== */
   --app-font-family: var(--font-sans);
-  --app-font-size: 13px;
+  --app-font-size: var(--app-font-body-size);
   --app-control-height: 30px;
   --app-control-radius: 8px;
   --app-btn-padding-x: 12px;
@@ -41,11 +41,6 @@
   --niri-transition-normal: 180ms cubic-bezier(0.4, 0, 0.2, 1);
   --niri-transition-slow: 300ms ease;
   --niri-transition-dialog: 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-
-:root.dark {
-  --font-sans: 'Maple Mono', 'Microsoft YaHei', monospace;
-  --font-mono: 'Maple Mono', 'Microsoft YaHei Mono', 'SimSun', monospace;
 }
 
 /* ===== iGPU / Battery-saver performance reductions ===== */

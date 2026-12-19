@@ -133,6 +133,8 @@ const updateSessionPresentation = (presentation) => {
 
 .terminal-theme-select {
   width: 220px;
+  min-width: 0;
+  max-width: 100%;
   flex: 0 1 220px;
 }
 

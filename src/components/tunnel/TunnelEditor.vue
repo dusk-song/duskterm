@@ -229,12 +229,12 @@ function autoPort() {
 .tunnel-advanced { display: grid; gap: 9px; color: var(--app-text-secondary); }
 .tunnel-advanced[open] > :not(summary) { margin-top: 9px; }
 .tunnel-public { display: flex; gap: 8px; align-items: center; }
-.tunnel-editor-footer { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--app-border-shadow); padding-top: 12px; }
+.tunnel-editor-footer { display: flex; flex-wrap: wrap; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--app-border-shadow); padding-top: 12px; }
 .tunnel-editor-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
 .tunnel-editor-error { display: flex; min-width: 0; align-items: center; gap: 8px; color: var(--color-danger); overflow-wrap: anywhere; }
 @media(max-width: 640px) {
   .tunnel-editor-body { grid-template-columns: 1fr; }
   .tunnel-preview { border-left: 0; border-top: 1px solid var(--app-border-shadow); padding: 12px 0 0; }
-  .tunnel-field { grid-template-columns: 96px minmax(0, 1fr); }
+  .tunnel-field { grid-template-columns: min(96px, 30%) minmax(0, 1fr); }
 }
 </style>

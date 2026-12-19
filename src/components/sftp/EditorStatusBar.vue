@@ -36,11 +36,11 @@ defineExpose({ setCursor });
 
 <style scoped>
 .editor-statusbar {
-  min-height: 34px;
-  padding: 6px 12px;
+  min-height: 32px;
+  padding: 4px 8px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px 6px;
   flex-wrap: wrap;
   border-top: 1px solid var(--app-border-shadow, rgba(255, 255, 255, 0.08));
   color: var(--app-text-muted);
@@ -52,11 +52,22 @@ defineExpose({ setCursor });
 .editor-status-item {
   display: inline-flex;
   align-items: center;
-  min-height: 24px;
-  padding: 0 8px;
+  min-height: 22px;
+  padding: 0 6px;
   border-radius: var(--niri-radius-sm, 4px);
   background: color-mix(in srgb, var(--app-text-muted, #ABB2BF) 10%, transparent);
   color: var(--app-text-muted);
   font-size: 11px;
+}
+@media (max-height: 420px) {
+  .editor-statusbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+  .editor-status-item {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
 }
 </style>

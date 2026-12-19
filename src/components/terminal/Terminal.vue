@@ -55,7 +55,7 @@ import {
   replaceTerminalInputState,
   updateTerminalInputState,
 } from '@/utils/terminalCommandHistory';
-import { getTerminalTheme, loadTerminalThemeSettings, resolveTerminalFontChoice } from '@/utils/terminalTheme';
+import { buildTerminalFontFamily, getTerminalTheme, loadTerminalThemeSettings } from '@/utils/terminalTheme';
 
 const props = defineProps({
   sessionId: {
@@ -855,9 +855,7 @@ const SEARCH_INPUT_DEBOUNCE_MS = 100;
 const SEARCH_REFRESH_MS = 250;
 const SEARCH_SELECTION_MAX_LENGTH = 512;
 const terminalThemeSettings = ref(loadTerminalThemeSettings());
-const TERMINAL_MONO_FONTS = '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono"';
-const TERMINAL_CJK_FONTS = '"Sarasa Mono SC", "Microsoft YaHei Mono", "Microsoft YaHei"';
-const DEFAULT_TERMINAL_FONT = `"Maple Mono", ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, monospace`;
+const TERMINAL_MIN_CONTRAST_RATIO = 4.5;
 const ZOOM_STEP = 2;
 const ZOOM_INTERVAL_MS = 80;
 const WHEEL_ZOOM_THRESHOLD_PX = 40;
@@ -942,14 +940,6 @@ async function listenTerminalEvent(event, handler) {
   return null;
 }
 
-const buildTerminalFontFamily = (configuredFontFamily) => {
-  const value = resolveTerminalFontChoice(configuredFontFamily);
-  if (value === 'default') return DEFAULT_TERMINAL_FONT;
-  const isFormatted = value.includes(',') || value.startsWith('"') || value.startsWith("'");
-  const primary = !isFormatted && /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
-  return `${primary}, ${TERMINAL_MONO_FONTS}, ${TERMINAL_CJK_FONTS}, "Maple Mono", monospace`;
-};
-
 const resolveCssColor = (value, fallback) => {
   if (typeof document === 'undefined') return fallback;
   const probe = document.createElement('span');
@@ -965,15 +955,17 @@ const resolveCssColor = (value, fallback) => {
 
 const applyTerminalTheme = () => {
   if (!term) return;
-  const themeKey = terminalThemeSettings.value.theme || 'default';
+  const themeKey = terminalThemeSettings.value.theme;
   const baseTheme = getTerminalTheme(themeKey, isDark.value);
   const appShell = terminalWrapperRef.value?.closest('.app-shell');
   const hasGlobalBackground = !!appShell?.classList.contains('has-global-background');
   const opaqueThemeBackground = resolveCssColor(
-    baseTheme.background || 'var(--app-bg-dialog)',
+    'var(--app-panel-bg)',
     baseTheme.background || '#1e1e1e'
   );
-  const themeBackground = hasGlobalBackground ? 'rgba(0, 0, 0, 0)' : opaqueThemeBackground;
+  // Keep the panel's RGB channels even when its alpha is zero: xterm uses
+  // the RGB color to calculate contrast while the global background remains visible.
+  const themeBackground = hasGlobalBackground ? `${baseTheme.background}00` : opaqueThemeBackground;
   const selectionBackground = resolveCssColor(
     baseTheme.selectionBackground || 'var(--app-selection-bg)',
     'rgba(192,132,47,0.46)'
@@ -981,16 +973,18 @@ const applyTerminalTheme = () => {
   const theme = {
     ...baseTheme,
     background: themeBackground,
-    cursorAccent: baseTheme.cursorAccent || opaqueThemeBackground,
+    foreground: resolveCssColor('var(--app-text)', baseTheme.foreground),
+    cursorAccent: opaqueThemeBackground,
     selectionBackground,
     selectionInactiveBackground: baseTheme.selectionInactiveBackground || selectionBackground
   };
+  term.options.minimumContrastRatio = TERMINAL_MIN_CONTRAST_RATIO;
   term.options.theme = theme;
 
   const wrapper = terminalWrapperRef.value;
   if (wrapper) {
     wrapper.style.setProperty('--terminal-theme-bg', themeBackground);
-    wrapper.style.setProperty('--terminal-theme-fg', theme.foreground || '#d4d4d4');
+    wrapper.style.setProperty('--terminal-cursor-color', theme.cursor || theme.foreground);
   }
 
   if (typeof term.refresh === 'function' && term.rows > 0) {
@@ -1007,7 +1001,7 @@ const handleTerminalThemeChanged = (event) => {
 
 const handleGlobalBackgroundAvailabilityChanged = () => requestAnimationFrame(applyTerminalTheme);
 
-watch(isDark, applyTerminalTheme);
+watch(isDark, applyTerminalTheme, { flush: 'post' });
 
 const recordCommandHistory = (command, source = 'terminal') => {
   const session = currentSession.value;
@@ -2629,13 +2623,6 @@ onMounted(async () => {
   const isCached = !!cached;
 
   if (!isCached) {
-    // xterm measures cells when opening. Load the bundled face before measuring.
-    const font = '14px "Maple Mono"';
-    if (fontFamily === DEFAULT_TERMINAL_FONT && document.fonts && !document.fonts.check(font, 'W中文')) {
-      await document.fonts.load(font, 'W中文').catch(() => {});
-      if (terminalDisposed) return;
-    }
-
     // 2. Configure Decoder
     if (config.encoding && config.encoding !== 'UTF-8') {
       try {
@@ -2660,14 +2647,15 @@ onMounted(async () => {
       lineHeight: 1.0,
       letterSpacing: 0,
       customGlyphs: true,
-      theme: getTerminalTheme(terminalThemeSettings.value.theme || 'default', isDark.value),
+      theme: getTerminalTheme(terminalThemeSettings.value.theme, isDark.value),
       allowProposedApi: true,
       scrollback: 50000,
       cols: 120,
       rows: 40,
       // iGPU optimizations: skip transparency blending, skip bold-bright conversion
       allowTransparency: true,
-      drawBoldTextInBrightColors: false
+      drawBoldTextInBrightColors: false,
+      minimumContrastRatio: TERMINAL_MIN_CONTRAST_RATIO
     });
 
     fitAddon = new FitAddon();
@@ -3557,7 +3545,8 @@ onUnmounted(() => {
   position: relative;
   overflow: hidden;
   border-radius: 0;
-  --terminal-cursor-color: var(--terminal-theme-fg, #d4d4d4);
+  --terminal-cursor-color: var(--app-text);
+  container-type: inline-size;
 }
 
 .terminal-main {
@@ -3662,7 +3651,7 @@ onUnmounted(() => {
 .search-bar {
   position: absolute;
   top: 42px;
-  right: 22px;
+  right: 8px;
   z-index: var(--z-floating);
   display: flex;
   align-items: center;
@@ -3671,7 +3660,8 @@ onUnmounted(() => {
   border: 1px solid var(--app-border-shadow);
   border-radius: 6px;
   gap: 4px;
-  width: min(680px, calc(100% - 44px));
+  width: min(680px, calc(100% - 16px));
+  flex-wrap: wrap;
   max-width: calc(100% - 16px);
   box-sizing: border-box;
   pointer-events: auto;
@@ -3683,7 +3673,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   flex: 1 1 auto;
-  min-width: 80px;
+  min-width: min(100%, 120px);
 }
 
 .search-icon {
@@ -3748,7 +3738,7 @@ onUnmounted(() => {
   background: transparent;
   color: var(--app-text-muted);
   padding: 0;
-  line-height: 1;
+  line-height: var(--app-line-height-ui);
   cursor: pointer;
 }
 
@@ -3974,12 +3964,25 @@ onUnmounted(() => {
   color: var(--app-text-muted);
 }
 
-@media (max-width: 900px) {
+@container (max-width: 900px) {
   .serial-send-area {
     grid-template-columns: 1fr;
   }
   .serial-status-row > span:nth-child(n+3):nth-child(-n+6) {
     display: none;
+  }
+}
+
+@container (max-width: 420px) {
+  .search-bar {
+    top: 8px;
+    padding: 4px;
+  }
+  .serial-status-row {
+    flex-wrap: wrap;
+  }
+  .serial-send-input {
+    min-width: 0;
   }
 }
 

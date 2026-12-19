@@ -5,6 +5,7 @@ import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka
 import { Button } from '@/components/ui/button';
 import Input from '@/components/ui/input/Input.vue';
 import IconButton from '@/components/common/IconButton.vue';
+import TooltipHint from '@/components/ui/tooltip/TooltipHint.vue';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useAiStore } from '@/stores/ai';
 
@@ -134,7 +135,9 @@ function closeFocus(event) {
             <button class="workspace-toggle" type="button" :aria-expanded="expanded.has(workspace.id)" @click="toggle(workspace.id)">
               <component :is="expanded.has(workspace.id) ? ChevronDown : ChevronRight" :size="13" />
               <Folder :size="14" />
-              <span class="history-label" :title="workspace.name">{{ workspace.name }}</span>
+              <TooltipHint :text="workspace.name">
+                <span class="history-label">{{ workspace.name }}</span>
+              </TooltipHint>
             </button>
             <IconButton :icon="Plus" size="sm" :aria-label="`在「${workspace.name}」新建对话`" :action="() => navigate('new', workspace.id)" />
             <IconButton :icon="Pencil" size="sm" :disabled="busy" :aria-label="`重命名「${workspace.name}」`" :action="() => editWorkspace(workspace)" />
@@ -145,9 +148,11 @@ function closeFocus(event) {
             <p v-if="!groups.get(workspace.id)?.length" class="history-empty">暂无对话</p>
             <div v-for="conversation in groups.get(workspace.id)" :key="conversation.id" class="history-entry">
               <div class="conversation-row">
-                <button type="button" class="conversation-title" :class="{ active: conversation.id === store.current?.id }"
-                  :aria-current="conversation.id === store.current?.id ? 'true' : undefined"
-                  :title="conversation.title" @click="navigate('open', conversation.id)">{{ conversation.title }}</button>
+                <TooltipHint :text="conversation.title">
+                  <button type="button" class="conversation-title" :class="{ active: conversation.id === store.current?.id }"
+                    :aria-current="conversation.id === store.current?.id ? 'true' : undefined"
+                    @click="navigate('open', conversation.id)">{{ conversation.title }}</button>
+                </TooltipHint>
                 <Button v-if="store.workspaces.length > 1" variant="ghost" size="xs" :disabled="busy"
                   :aria-label="`移动「${conversation.title}」`"
                   @click="moving = moving === conversation.id ? null : conversation.id">移动</Button>

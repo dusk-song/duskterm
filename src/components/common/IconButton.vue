@@ -57,7 +57,7 @@ const props = defineProps({
    */
   tooltipDelay: {
     type: Number,
-    default: 200,
+    default: undefined,
   },
 
   /**

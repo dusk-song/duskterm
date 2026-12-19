@@ -25,7 +25,7 @@ const props = defineProps({
   collisionPadding: { type: [Number, Object], required: false },
   arrowPadding: { type: Number, required: false },
   sticky: { type: String, required: false },
-  hideWhenDetached: { type: Boolean, required: false },
+  hideWhenDetached: { type: Boolean, required: false, default: true },
   positionStrategy: { type: String, required: false },
   updatePositionStrategy: { type: String, required: false },
   class: { type: null, required: false },
@@ -43,7 +43,7 @@ const forwarded = useForwardPropsEmits(delegatedProps, emits);
       data-slot="tooltip-content"
       v-bind="{ ...forwarded, ...$attrs }"
       :class="cn(
-        'app-tooltip-content data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=delayed-open]:animate-in data-[state=delayed-open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 inline-flex items-center gap-1.5 has-[[data-slot=kbd]]:pr-1.5 [&_[data-slot=kbd]]:relative [&_[data-slot=kbd]]:isolate [&_[data-slot=kbd]]:z-[1] [&_[data-slot=kbd]]:rounded-sm z-[var(--z-tooltip)] w-fit origin-[var(--reka-tooltip-content-transform-origin)]',
+        'app-tooltip-content inline-flex items-center gap-1.5 has-[[data-slot=kbd]]:pr-1.5 [&_[data-slot=kbd]]:relative [&_[data-slot=kbd]]:isolate [&_[data-slot=kbd]]:z-[1] [&_[data-slot=kbd]]:rounded-sm z-[var(--z-tooltip)] w-fit origin-[var(--reka-tooltip-content-transform-origin)]',
         props.class,
       )"
     >
@@ -63,7 +63,7 @@ const forwarded = useForwardPropsEmits(delegatedProps, emits);
   color: var(--app-text);
   font-family: var(--app-font-family);
   font-size: 12px;
-  line-height: 1.35;
+  line-height: var(--app-line-height-caption);
   overflow-wrap: anywhere;
   white-space: normal;
   pointer-events: none;
