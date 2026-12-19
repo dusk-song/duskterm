@@ -1,11 +1,19 @@
+export function redisKeyIdentity(row) {
+  return row.identity ? `preview:${row.key.length}:${row.identity}` : `key:${row.key.length}:${row.key.base64}`;
+}
+
+export function redisKeyScanOptions(pattern, kind, all) {
+  const searching = Boolean(pattern || kind);
+  return { limit: all ? Infinity : 500, maxPages: all || searching ? Infinity : 80, bulk: all || searching };
+}
+
 // SCAN can return an empty page before its cursor reaches zero, and may repeat keys.
 export async function scanRedisKeyPages({
   start = '0', initial = [], limit = 500, maxPages = 80,
   readPage, formatRow = row => row,
-  isCurrent = () => true, shouldPause = () => false, onUpdate = () => {}, onProgress = () => {},
+  isCurrent = () => true, shouldPause = () => false, onUpdate = () => {}, onProgress = () => {}, publishIntermediate = true,
 }) {
-  const signature = row => row.key.length + ':' + row.key.base64;
-  const unique = new Map(initial.map(row => [signature(row), row]));
+  const unique = new Map(initial.map(row => [redisKeyIdentity(row), row]));
   let cursor = start;
   let publishedAt = performance.now();
   let lastProgress = publishedAt;
@@ -24,7 +32,7 @@ export async function scanRedisKeyPages({
     const page = await readPage(cursor);
     if (!isCurrent()) return;
     for (const row of page.keys) {
-      const id = signature(row);
+      const id = redisKeyIdentity(row);
       if (!unique.has(id)) {
         found += 1;
       } else if (unique.get(id).kind === row.kind) continue;
@@ -43,7 +51,7 @@ export async function scanRedisKeyPages({
       onProgress(unique.size);
       lastProgress = now;
     }
-    if (finished || publishProgress) publish(finished);
+    if (finished || publishIntermediate && publishProgress) publish(finished);
     if (finished) return;
     // Give input/scroll/stop events time to run between IPC batches.
     await new Promise(resolve => setTimeout(resolve, 0));

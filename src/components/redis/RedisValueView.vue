@@ -113,9 +113,10 @@ async function copyPreview() {
       <span v-if="!hideSize" class="text-xs">{{ value.length }} B</span>
       <SettingsSelect item-class="text-sm" v-model="mode" aria-label="查看方式" class="!w-32" :options="modes" />
       <TooltipHint :text="'复制' + props.label">
-        <Button variant="secondary" size="icon-lg" class="[&_svg:not([class*=size-])]:size-4"
+        <Button variant="ghost" size="icon-lg" class="[&_svg:not([class*=size-])]:size-4"
           :aria-label="'复制' + props.label" :disabled="pending" @click="copyPreview"><Copy /></Button>
       </TooltipHint>
+      <slot name="actions" />
     </div>
     <pre ref="previewRef" class="min-w-0 overflow-auto rounded-lg border border-border bg-[var(--app-input-bg)] p-3 font-mono leading-relaxed"
       :class="[fill ? 'min-h-0 flex-1' : 'min-h-32 max-h-[46vh]', hexMode ? 'whitespace-pre' : 'whitespace-pre-wrap break-all']"><template v-if="jsonParts"><template v-for="(part, i) in jsonParts" :key="i"><span v-if="part.tone" :data-tone="part.tone">{{ part.text }}</span><template v-else>{{ part.text }}</template></template></template><template v-else>{{ content || '（空值）' }}</template></pre>

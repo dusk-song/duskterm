@@ -52,9 +52,10 @@ fn cursor(value: &str) -> Result<&str, String> {
 pub struct KeyPage {
     keys: Vec<Key>,
     next_cursor: String,
+    primary: Option<super::Endpoint>,
 }
 
-type ScanReply = (String, Vec<(Vec<u8>, usize, String)>);
+type ScanReply = (String, Vec<(Vec<u8>, usize, String, String)>);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -251,6 +252,7 @@ async fn scan_cluster(
 struct Key {
     key: Bytes,
     kind: String,
+    identity: String,
 }
 
 #[tauri::command]
@@ -274,7 +276,7 @@ pub async fn redis_scan(
     let runtime = state.session(&id).await?;
     let (mut connection, primary) = runtime.connection_target(db, false).await?;
     let pattern = if pattern.is_empty() { "*" } else { &pattern };
-    let count = if bulk.unwrap_or(false) { 512 } else { 256 };
+    let count = if bulk.unwrap_or(false) { 1024 } else { 256 };
     let (next_cursor, keys) = match &mut connection {
         Connection::Cluster(cluster, _) => {
             scan_cluster(cluster, &start, pattern, &kind, count).await?
@@ -301,11 +303,13 @@ pub async fn redis_scan(
     };
     Ok(KeyPage {
         next_cursor,
+        primary,
         keys: keys
             .into_iter()
-            .map(|(value, len, kind)| Key {
+            .map(|(value, len, kind, identity)| Key {
                 key: Bytes::new(value, len),
                 kind,
+                identity,
             })
             .collect(),
     })
@@ -329,6 +333,7 @@ struct Entry {
     value: Bytes,
     score: String,
     index: Option<u64>,
+    identity: String,
 }
 
 #[tauri::command]
@@ -350,7 +355,7 @@ pub async fn redis_detail(
     }
     let runtime = state.session(&id).await?;
     let (mut connection, primary) = runtime.connection_target(db, false).await?;
-    type Row = (Vec<u8>, usize, Vec<u8>, usize, String);
+    type Row = (Vec<u8>, usize, Vec<u8>, usize, String, String);
     type DetailReply = (String, i64, usize, String, Vec<u8>, Vec<Row>);
     let (kind, ttl_ms, size, next_cursor, value, entries): DetailReply = Script::new(DETAIL)
         .key(key)
@@ -372,12 +377,15 @@ pub async fn redis_detail(
         entries: entries
             .into_iter()
             .enumerate()
-            .map(|(position, (field, field_len, value, len, score))| Entry {
-                field: Bytes::new(field, field_len),
-                value: Bytes::new(value, len),
-                score,
-                index: indexed.then_some(offset.saturating_add(position as u64)),
-            })
+            .map(
+                |(position, (field, field_len, value, len, score, identity))| Entry {
+                    field: Bytes::new(field, field_len),
+                    value: Bytes::new(value, len),
+                    score,
+                    index: indexed.then_some(offset.saturating_add(position as u64)),
+                    identity,
+                },
+            )
             .collect(),
     })
 }
@@ -409,15 +417,23 @@ pub async fn redis_ttl(
     id: String,
     db: u32,
     key: String,
-) -> Result<i64, String> {
+) -> Result<TtlReport, String> {
     let key = bytes(&key, MAX_KEY)?;
     let runtime = state.session(&id).await?;
-    let mut connection = runtime.connection(db, false).await?;
-    ::redis::cmd("PTTL")
+    let (mut connection, primary) = runtime.connection_target(db, false).await?;
+    let ttl_ms = ::redis::cmd("PTTL")
         .arg(key)
         .query_async(&mut connection)
         .await
-        .map_err(redis_error)
+        .map_err(redis_error)?;
+    Ok(TtlReport { ttl_ms, primary })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtlReport {
+    ttl_ms: i64,
+    primary: Option<super::Endpoint>,
 }
 
 #[tauri::command]

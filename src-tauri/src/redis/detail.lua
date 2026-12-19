@@ -9,7 +9,9 @@ local next_cursor = '0'
 local value = ''
 local entries = {}
 local function row(field, data, score, limit)
-    return {string.sub(field, 1, limit), #field, string.sub(data, 1, limit), #data, score or ''}
+    -- The preview limit may change on the next SCAN page; hash the full member identity.
+    local identity = kind == 'list' and '' or redis.sha1hex(kind == 'hash' and field or data)
+    return {string.sub(field, 1, limit), #field, string.sub(data, 1, limit), #data, score or '', identity}
 end
 if ARGV[3] == '1' then
     if kind == 'ReJSON-RL' then kind = 'json'

@@ -51,7 +51,18 @@ elseif view == 'json' and (kind == 'ReJSON-RL' or kind == 'json') then
     if json then table.insert(rows, {cell(json, 65536)}) end
 elseif view == 'bitmap' and (kind == 'string' or kind == 'bitmap') then
     local offset = tonumber(arg)
-    local data = redis.call('GETRANGE', key, offset, offset + 7)
+    local data
+    if kind == 'bitmap' then
+        local bytes = {}
+        for byte = offset, offset + 7 do
+            local value = 0
+            for bit = 0, 7 do value = value * 2 + redis.call('GETBIT', key, byte * 8 + bit) end
+            table.insert(bytes, string.char(value))
+        end
+        data = table.concat(bytes)
+    else
+        data = redis.call('GETRANGE', key, offset, offset + 7)
+    end
     table.insert(rows, {cell(data, 8)})
 elseif view == 'hyperloglog' and kind == 'string' then
     -- The multi-key form computes the estimate without updating the stored cache.
