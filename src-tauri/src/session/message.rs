@@ -166,4 +166,10 @@ pub enum SessionMessage {
         tunnel_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    CheckTunnelTarget {
+        app_handle: AppHandle,
+        tunnel_state: TunnelState,
+        tunnel_id: String,
+        respond_to: oneshot::Sender<Result<TunnelInfo, String>>,
+    },
 }

@@ -36,11 +36,10 @@ const terminalSettings = ref(loadTerminalThemeSettings());
 const isClassicTabs = computed(
   () => terminalSettings.value.sessionPresentation === TERMINAL_SESSION_PRESENTATIONS.CLASSIC_TABS
 );
-const activeSavedSessionId = computed(() => {
+const activeSshPanel = computed(() => {
   const config = activePanel.value?.config;
   const protocol = String(config?.protocol || 'ssh').trim().toLowerCase();
-  if (protocol !== 'ssh') return '';
-  return String(config?.id || '').trim();
+  return config && protocol === 'ssh' ? activePanel.value : null;
 });
 
 const scrollIndex = ref(0);
@@ -210,8 +209,8 @@ const panelStripStyle = computed(() => isClassicTabs.value
       @activate="emit('activate', $event)" @close="emit('close-panel', $event)"
       @move="(...args) => emit('move-panel', ...args)"
       @duplicate="emit('duplicate-panel', $event)" @reconnect="emit('reconnect-panel', $event)" />
-    <TunnelQuickActions v-if="hasPanels && activeSavedSessionId && !isClassicTabs"
-      :session-id="activeSavedSessionId" />
+    <TunnelQuickActions v-if="hasPanels && activeSshPanel && !isClassicTabs"
+      :session="activeSshPanel" />
     <TooltipHint v-if="hasPanels && activePanelId && !isClassicTabs" text="关闭当前会话（Ctrl+Shift+W）" side="bottom">
       <button type="button" class="terminal-session-close" aria-label="关闭当前会话"
         @mousedown.stop @click.stop="closeActivePanel">
@@ -219,7 +218,7 @@ const panelStripStyle = computed(() => isClassicTabs.value
       </button>
     </TooltipHint>
     <div v-if="hasPanels" class="panel-scroll-track">
-      <TunnelQuickActions v-if="isClassicTabs && activeSavedSessionId" :session-id="activeSavedSessionId" />
+      <TunnelQuickActions v-if="isClassicTabs && activeSshPanel" :session="activeSshPanel" />
       <div class="panel-scroll-strip" :style="panelStripStyle"
         :class="{ transitioning: isTransitioning && !isClassicTabs, 'is-stacked': isClassicTabs }"
         @transitionend="onTransitionEnd">

@@ -49,6 +49,7 @@ import { useAiStore } from './stores/ai';
 import { useSecurityStore } from './stores/security';
 import { useTransfersStore } from './stores/transfers';
 import { useSshStore } from './stores/ssh';
+import { useTunnelStore } from './stores/tunnels';
 import { isRedisProfile, useRedisStore } from './stores/redis';
 import { invokeCommand, listenEvent } from './utils/ipc';
 import { normalizeMouseBindingEvent } from './utils/keybindings';
@@ -65,6 +66,7 @@ const createOpenedMountState = (visible) => {
 };
 
 const sshStore = useSshStore();
+const tunnelStore = useTunnelStore();
 const redisStore = useRedisStore();
 const transferStore = useTransfersStore();
 const aiStore = useAiStore();
@@ -110,8 +112,10 @@ onApp('menu:file_prefs', () => { isSettingsVisible.value = true; });
 onApp('app:theme-change', (e) => {
   setTheme(e.detail);
 });
-onApp('app:open-tunnel', () => {
-  preferredTunnelSessionId.value = activeSftpWorkspaceId.value;
+onApp('app:open-tunnel', (event) => {
+  preferredTunnelSessionId.value = event.detail?.profileId || '';
+  preferredTunnelRuntimeSessionId.value = event.detail?.runtimeSessionId || activeSftpWorkspaceId.value;
+  tunnelOpenMode.value = event.detail?.mode || '';
   isTunnelModalVisible.value = true;
 });
 onApp('app:open-tool-panels', () => {
@@ -246,6 +250,8 @@ const isTunnelModalVisible = ref(false);
 const isSessionModalMounted = createOpenedMountState(isSessionModalVisible);
 const isTunnelModalMounted = createOpenedMountState(isTunnelModalVisible);
 const preferredTunnelSessionId = ref('');
+const preferredTunnelRuntimeSessionId = ref('');
+const tunnelOpenMode = ref('');
 const currentEditSession = ref(null);
 const showSessionPanel = ref(false);
 const sftpPanelVisibility = createSessionBooleanState(false);
@@ -1292,6 +1298,7 @@ onMounted(async () => {
     unlistenSftpHostkey?.();
   };
   scheduleInitialSessionLoad();
+  void tunnelStore.refresh().catch(error => { console.error('Failed to load tunnel status:', error); });
   loadKeybindings();
   refreshMainUiSettings();
   cleanupUnusedBackgroundResources();
@@ -1483,7 +1490,8 @@ useWindowInteraction({ onResize: measureWorkspace });
         :sessionData="currentEditSession" @redis-saved="finishRedisProfileEditor" />
 
       <TunnelModal v-if="isTunnelModalMounted" v-model:visible="isTunnelModalVisible"
-        :preferred-session-id="preferredTunnelSessionId" />
+        :preferred-session-id="preferredTunnelSessionId"
+        :preferred-runtime-session-id="preferredTunnelRuntimeSessionId" :open-mode="tunnelOpenMode" />
 
       <!-- Settings Modal -->
       <SettingsModal v-if="isSettingsMounted" v-model:visible="isSettingsVisible" />

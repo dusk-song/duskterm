@@ -5,6 +5,7 @@ use aes_gcm::{
 use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -114,6 +115,8 @@ pub struct TunnelConfig {
     pub target_port: Option<u16>,
     pub server_alive_interval: u64,
     pub allow_public_bind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_scheme: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -140,6 +143,13 @@ pub struct CommandKnowledgeEntry {
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct StorageData {
     sessions: Vec<SessionConfig>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionExportData {
+    sessions: Vec<SessionConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tunnels: Vec<TunnelConfig>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -323,13 +333,21 @@ fn load_tunnel_storage_data(state: &StorageState) -> Result<TunnelStorageData, S
         return Ok(TunnelStorageData::default());
     }
     let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    Ok(serde_json::from_str(&content).unwrap_or_default())
+    serde_json::from_str(&content).map_err(|error| format!("隧道配置文件读取失败：{error}"))
 }
 
 fn save_tunnel_storage_data(state: &StorageState, data: &TunnelStorageData) -> Result<(), String> {
-    let path = state.get_tunnels_path();
+    write_json_atomic(&state.get_tunnels_path(), data)
+}
+
+fn write_json_atomic(path: &std::path::Path, data: &impl Serialize) -> Result<(), String> {
     let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    let parent = path.parent().ok_or_else(|| "无效的配置文件路径".to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    file.write_all(json.as_bytes()).map_err(|error| error.to_string())?;
+    file.as_file().sync_all().map_err(|error| error.to_string())?;
+    file.persist(path).map_err(|error| error.error.to_string())?;
+    Ok(())
 }
 
 fn load_command_knowledge_storage_data(
@@ -467,9 +485,14 @@ fn normalize_tunnel_config(
 
     config.name = config.name.trim().to_string();
     if config.name.is_empty() {
+        let listen_port = if config.listen_port == 0 {
+            "自动端口".to_string()
+        } else {
+            config.listen_port.to_string()
+        };
         config.name = format!(
             "{}:{} [{}]",
-            config.listen_host, config.listen_port, config.mode
+            config.listen_host, listen_port, config.mode
         );
     }
 
@@ -482,9 +505,8 @@ fn normalize_tunnel_config(
             host.to_string()
         }
     };
-    if config.listen_port == 0 {
-        return Err("Tunnel listen port is required".to_string());
-    }
+    // Port zero requests automatic allocation and is persisted as a rule preference.
+    config.access_scheme = normalize_tunnel_access_scheme(config.access_scheme, &config.mode)?;
 
     config.server_alive_interval = if config.server_alive_interval == 0 {
         0
@@ -520,6 +542,19 @@ fn normalize_tunnel_config(
     config.updated_at = timestamp;
 
     Ok(config)
+}
+
+pub(crate) fn normalize_tunnel_access_scheme(value: Option<String>, mode: &str) -> Result<Option<String>, String> {
+    let Some(value) = normalize_optional_text(value) else {
+        return Ok(None);
+    };
+    if mode != "local" {
+        return Ok(None);
+    }
+    match value.as_str() {
+        "http" | "https" => Ok(Some(value)),
+        _ => Err("Unsupported tunnel access scheme".to_string()),
+    }
 }
 
 pub fn load_session_record(state: &StorageState, id: &str) -> Result<SessionConfig, String> {
@@ -813,7 +848,10 @@ pub fn save_tunnel_config(
     let sessions = load_storage_data(&state)?.sessions;
     if !sessions
         .iter()
-        .any(|session| session.id == config.session_id)
+        .any(|session| {
+            session.id == config.session_id
+                && session.protocol.as_deref().unwrap_or("ssh").trim().eq_ignore_ascii_case("ssh")
+        })
     {
         return Err("Saved session for tunnel config no longer exists".to_string());
     }
@@ -881,6 +919,7 @@ pub fn duplicate_tunnel_config(
         target_port: source.target_port,
         server_alive_interval: source.server_alive_interval,
         allow_public_bind: source.allow_public_bind,
+        access_scheme: source.access_scheme.clone(),
         created_at: timestamp,
         updated_at: timestamp,
     };
@@ -996,8 +1035,11 @@ pub fn export_sessions_to(
         })?;
     }
 
-    let json = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-    fs::write(&_validated, json).map_err(|e| format!("导出失败: {}", e))?;
+    let export = SessionExportData {
+        sessions: data.sessions,
+        tunnels: load_tunnel_storage_data(&state)?.tunnels,
+    };
+    write_json_atomic(&_validated, &export).map_err(|e| format!("导出失败: {}", e))?;
     Ok(())
 }
 
@@ -1059,19 +1101,20 @@ pub fn import_sessions_from(
     // Validate source path exists and is readable (import requires existing file)
     let validated = validate_io_path(&source_path, true)?;
     let content = fs::read_to_string(&validated).map_err(|e| format!("读取导入文件失败: {}", e))?;
-    let imported: StorageData = serde_json::from_str(&content)
+    let imported: SessionExportData = serde_json::from_str(&content)
         .map_err(|_| "文件格式不正确，请选择有效的会话导出文件".to_string())?;
 
     let dest_path = state.get_sessions_path();
     let mut existing: StorageData = if dest_path.exists() {
         let existing_content =
             fs::read_to_string(&dest_path).map_err(|e| format!("读取现有会话失败: {}", e))?;
-        serde_json::from_str(&existing_content).unwrap_or_default()
+        serde_json::from_str(&existing_content)
+            .map_err(|e| format!("读取现有会话失败: {e}"))?
     } else {
         StorageData::default()
     };
 
-    let existing_ids: std::collections::HashSet<String> =
+    let mut existing_ids: std::collections::HashSet<String> =
         existing.sessions.iter().map(|s| s.id.clone()).collect();
 
     let mut added = 0u32;
@@ -1082,7 +1125,7 @@ pub fn import_sessions_from(
             skipped += 1;
             continue;
         }
-        if existing_ids.contains(&sid) {
+        if !existing_ids.insert(sid) {
             skipped += 1;
             continue;
         }
@@ -1123,12 +1166,42 @@ pub fn import_sessions_from(
         added += 1;
     }
 
-    if added == 0 {
+    let mut tunnels = if imported.tunnels.is_empty() {
+        TunnelStorageData::default()
+    } else {
+        load_tunnel_storage_data(&state)?
+    };
+    let mut tunnel_ids: std::collections::HashSet<String> =
+        tunnels.tunnels.iter().map(|rule| rule.id.clone()).collect();
+    let mut added_tunnels = 0;
+    for rule in imported.tunnels {
+        if tunnel_ids.contains(&rule.id) {
+            continue;
+        }
+        if !existing.sessions.iter().any(|session| {
+            session.id == rule.session_id
+                && session.protocol.as_deref().unwrap_or("ssh").trim().eq_ignore_ascii_case("ssh")
+        }) {
+            return Err(format!("隧道 {} 所属的 SSH 会话不存在", rule.name));
+        }
+        let rule = normalize_tunnel_config(rule, None)?;
+        tunnel_ids.insert(rule.id.clone());
+        tunnels.tunnels.push(rule);
+        added_tunnels += 1;
+    }
+
+    if added == 0 && added_tunnels == 0 {
         return Err(format!("未添加新会话（{} 个重复或无效）", skipped));
     }
 
-    let json = serde_json::to_string_pretty(&existing).map_err(|e| e.to_string())?;
-    fs::write(&dest_path, json).map_err(|e| format!("写入会话文件失败: {}", e))?;
+    if added > 0 {
+        write_json_atomic(&dest_path, &existing)
+            .map_err(|e| format!("写入会话文件失败: {e}"))?;
+    }
+    if added_tunnels > 0 {
+        save_tunnel_storage_data(&state, &tunnels)
+            .map_err(|e| format!("写入隧道配置失败，可重新导入以补充隧道: {e}"))?;
+    }
 
     Ok(())
 }

@@ -576,7 +576,11 @@ impl SessionSupervisor {
         let session_id = Self::normalized_session_id(request.session_id.clone())
             .unwrap_or_else(|| Self::GLOBAL_TUNNEL_RUNTIME_ID.to_string());
 
-        let actor = self.get_or_spawn_actor(&session_id);
+        let actor = if request.temporary == Some(true) {
+            self.get_actor(&session_id)?
+        } else {
+            self.get_or_spawn_actor(&session_id)
+        };
         let (respond_to, rx) = oneshot::channel();
         actor
             .sender
@@ -641,6 +645,22 @@ impl SessionSupervisor {
 
         rx.await
             .map_err(|_| "Session actor dropped tunnel stop response".to_string())?
+    }
+
+    pub async fn check_tunnel_target(
+        &self,
+        app_handle: AppHandle,
+        tunnel_state: TunnelState,
+        tunnel_id: String,
+    ) -> Result<TunnelInfo, String> {
+        let session_id = tunnel_state.session_id_for_tunnel(&tunnel_id)?
+            .unwrap_or_else(|| Self::GLOBAL_TUNNEL_RUNTIME_ID.to_string());
+        let actor = self.get_actor(&session_id)?;
+        let (respond_to, rx) = oneshot::channel();
+        actor.sender.send(SessionMessage::CheckTunnelTarget {
+            app_handle, tunnel_state, tunnel_id, respond_to,
+        }).map_err(|_| "Failed to send tunnel check message".to_string())?;
+        rx.await.map_err(|_| "Session actor dropped tunnel check response".to_string())?
     }
 
     pub async fn connect_sftp(

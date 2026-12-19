@@ -62,6 +62,7 @@ rmp-serde = "1"
 portable-pty = "0.9.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 webp = "0.3"
+tempfile = "3"
 
 alloc-stdlib = "=0.2.2"
 brotli-decompressor = "=5.0.1"
@@ -75,7 +76,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 drag = "2.1.1"
-tempfile = "3"
 windows = { version = "0.52", features = [
   "implement",
   "Win32_Foundation",
