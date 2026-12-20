@@ -4,7 +4,7 @@
    ═══════════════════════════════════════════ */
 
 .settings-content {
-  @apply flex flex-col gap-2;
+  @apply flex min-w-0 flex-col gap-2;
 }
 
 .settings-content.scrollable-y,
@@ -35,7 +35,7 @@
 
 /* Row — label + control 左对齐，紧凑间距 */
 .setting-row {
-  @apply flex items-center gap-2 py-0.5 min-h-7;
+  @apply flex min-w-0 flex-wrap items-center gap-2 py-0.5 min-h-7;
 }
 
 .setting-label {
@@ -47,11 +47,11 @@
 }
 
 .setting-row .line-slider {
-  @apply flex-1 min-w-[100px] max-w-[200px];
+  @apply flex-1 min-w-[64px] max-w-[200px];
 }
 
 .setting-select {
-  @apply w-[160px] shrink-0;
+  @apply w-[160px] min-w-0 max-w-full shrink;
 }
 
 /* Color input */

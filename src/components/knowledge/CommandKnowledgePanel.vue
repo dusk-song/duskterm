@@ -385,13 +385,13 @@ onUnmounted(() => {
 .knowledge-toolbar {
   gap: 6px;
   min-width: 0;
+  flex-wrap: wrap;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--app-panel-divider);
-  padding: 0;
 }
 
 .knowledge-toolbar :deep(input) {
-  min-width: 120px;
+  min-width: min(120px, 100%);
   height: 30px;
   flex: 1 1 140px;
 }

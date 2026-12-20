@@ -376,7 +376,7 @@ const clearFinished = () => transferStore.clearFinishedTasks();
 }
 
 .transfer-panel.expanded {
-  flex-basis: min(360px, 42vh);
+  flex-basis: min(360px, max(140px, 42vh));
 }
 
 .transfer-header {
@@ -432,10 +432,13 @@ const clearFinished = () => transferStore.clearFinishedTasks();
 
 .transfer-toolbar {
   display: flex;
-  flex: 0 0 36px;
+  flex: 0 0 auto;
+  min-height: 36px;
   align-items: center;
   justify-content: space-between;
-  padding: 0 8px 0 14px;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 8px 3px 14px;
   border-bottom: 1px solid var(--app-panel-divider);
 }
 
@@ -443,7 +446,8 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+  flex-wrap: wrap;
   color: var(--app-text-muted);
   font-size: var(--app-font-caption-size);
 }
@@ -528,7 +532,7 @@ const clearFinished = () => transferStore.clearFinishedTasks();
   padding-top: 5px;
   color: var(--color-primary);
   font-size: 21px;
-  line-height: 1;
+  line-height: 1.25;
   text-align: center;
 }
 

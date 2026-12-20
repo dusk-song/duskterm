@@ -769,7 +769,7 @@ const groupOptions = computed(() => {
 <template>
   <Dialog v-model:open="dialogOpen" modal>
     <DialogContent showCloseButton draggable
-      class="flex h-[min(500px,calc(100vh-4rem))] max-h-[calc(100vh-4rem)] w-[640px] max-w-[90vw] flex-col sm:max-w-[90vw]"
+      class="session-dialog flex h-[min(500px,calc(100dvh-1.5rem))] max-h-[calc(100dvh-1.5rem)] w-[640px] max-w-[92vw] flex-col gap-3"
       @pointer-down-outside.prevent @interact-outside.prevent>
       <DialogHeader>
         <DialogTitle>{{ isEditMode ? '编辑会话' : '新建会话' }}</DialogTitle>
@@ -944,7 +944,7 @@ const groupOptions = computed(() => {
                       <label class="text-sm text-muted-foreground mb-1">路径</label>
                       <Input size="sm" class="w-[280px] flex-none" v-model="formState.private_key_path"
                         placeholder="选择 .pem, .ppk 或其他私钥文件" readonly />
-                      <Button variant="ghost" size="sm" @click="handleSelectKeyFile" class="mt-1">
+                      <Button variant="ghost" size="sm" @click="handleSelectKeyFile">
                         <FolderOpen :size="14" /> 浏览
                       </Button>
                     </div>
@@ -1006,7 +1006,7 @@ const groupOptions = computed(() => {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent :side-offset="4">
-                      <SelectItem value="default">默认等宽字体</SelectItem>
+                      <SelectItem value="default">系统默认等宽字体</SelectItem>
                       <SelectItem value="Consolas">Consolas</SelectItem>
                       <SelectItem value="'Courier New'">Courier New</SelectItem>
                       <SelectItem value="'Fira Code'">Fira Code</SelectItem>
@@ -1240,7 +1240,7 @@ const groupOptions = computed(() => {
   .protocol-tabs { padding-left: 0; padding-right: 0; }
   .session-form-content { padding-left: 0; padding-right: 0; }
   .config-tabs { flex-direction: column; max-height: none !important; }
-  .form-item > :is(input, button, div) { max-width: calc(100vw - 180px); }
+  .form-item > :is(input, button, div) { min-width: 0; }
 }
 /* =============================================
    Tailwind @apply — 组件样式层
@@ -1276,6 +1276,13 @@ const groupOptions = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  width: 280px;
+  max-width: 100%;
+}
+
+.serial-port-row > :first-child {
+  min-width: 0;
+  flex: 1;
 }
 
 .serial-refresh-button {
@@ -1314,13 +1321,18 @@ const groupOptions = computed(() => {
 
 /* ── 配置标签侧边栏 ── */
 .config-tabs {
-  @apply min-h-0 max-h-[55vh];
+  @apply min-h-0;
+}
+
+.config-tabs > div {
+  flex: 1;
+  min-width: 0;
 }
 
 
 /* ── 紧凑表单网格 ── */
 .compact-form-grid {
-  @apply flex flex-col gap-[0.5px];
+  @apply flex flex-col;
 }
 
 /* ── 高级功能区（卡片外观已剥离，保持透明） ── */

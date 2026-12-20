@@ -545,13 +545,13 @@ async function verifyAndChange() {
 <template>
   <Dialog v-model:open="dialogOpen" modal>
     <DialogContent showCloseButton draggable
-      class="settings-dialog flex h-[min(500px,calc(100vh-4rem))] max-h-[calc(100vh-4rem)] w-[740px] max-w-[90vw] flex-col sm:max-w-[90vw]">
+      class="settings-dialog flex h-[min(500px,calc(100dvh-1.5rem))] max-h-[calc(100dvh-1.5rem)] w-[740px] max-w-[92vw] flex-col gap-3">
       <DialogHeader>
         <DialogTitle>首选项</DialogTitle>
         <DialogDescription class="sr-only">配置应用的安全、外观、终端、快捷键等设置</DialogDescription>
       </DialogHeader>
 
-      <div class="flex-1 min-h-0 flex overflow-hidden" :inert="closing || undefined">
+      <div class="settings-body flex-1 min-h-0 flex overflow-hidden" :inert="closing || undefined">
         <div class="config-tab-sidebar flex min-h-0 w-34 shrink-0 flex-col gap-0.5 overflow-y-auto pr-2">
           <button v-for="tab in settingsTabs" :key="tab.key" type="button" :disabled="backgroundImporting"
             :class="['flex shrink-0 items-center gap-2 px-2 py-1.5 rounded text-sm text-left outline-none transition-[background,color,box-shadow]', 'focus-visible:[box-shadow:var(--app-focus-shadow)] disabled:pointer-events-none disabled:opacity-45', activeKey === tab.key ? 'bg-primary/15 text-primary font-semibold' : 'text-muted-foreground hover:bg-[var(--app-btn-hover)] hover:text-foreground active:bg-[var(--app-btn-pressed)]']"
@@ -561,7 +561,7 @@ async function verifyAndChange() {
           </button>
         </div>
 
-        <div class="tab-content flex-1 min-h-0 overflow-auto px-4 py-2">
+        <div class="tab-content flex-1 min-h-0 min-w-0 overflow-auto px-3 py-2">
           <div v-if="aiPaneMounted" v-show="activeKey === 'ai'"><SettingsAiPane ref="aiPane" /></div>
           <SettingsSecurityPane v-if="activeKey === 'security'" :security-store="securityStore"
             :current-lock-password="currentLockPassword" :lock-password="lockPassword"
@@ -617,7 +617,17 @@ async function verifyAndChange() {
 
 @media (max-width: 600px) {
   :global(.settings-dialog[data-slot="dialog-content"]) { padding-inline: 16px; }
-  .tab-content { padding-inline: 8px; }
+  .settings-body { flex-direction: column; }
+  .config-tab-sidebar {
+    width: 100%;
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0 0 4px;
+    border-bottom: 1px solid var(--app-panel-divider);
+  }
+  .config-tab-sidebar > button { white-space: nowrap; }
+  .tab-content { padding-inline: 0; }
 }
 
 @media (max-height: 420px) {

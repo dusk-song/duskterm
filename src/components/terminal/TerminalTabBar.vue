@@ -443,10 +443,10 @@ onBeforeUnmount(() => {
 .terminal-tab-label {
   min-width: 0;
   overflow: hidden;
-  font-family: system-ui, 'Microsoft YaHei UI', sans-serif;
+  font-family: var(--app-font-family);
   font-size: 12px;
   font-weight: 500;
-  line-height: 1;
+  line-height: var(--app-line-height-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

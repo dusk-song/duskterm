@@ -105,7 +105,7 @@ async function copy(text) {
 .bubble{max-width:100%;min-width:0;width:100%;border-radius:10px;padding:12px;background:var(--app-bg-dialog)}
 .user .bubble{width:fit-content;background:color-mix(in srgb,var(--color-primary) 13%,var(--app-bg-dialog));border:1px solid color-mix(in srgb,var(--color-primary) 20%,transparent)}
 .user-content{white-space:pre-wrap}.alternative .bubble{border:1px dashed var(--app-border-light)}
-.version{display:block;margin-bottom:8px;font-size:10px;color:var(--app-text-muted)}
+.version{display:block;margin-bottom:8px;font-size:11px;color:var(--app-text-muted)}
 .terminal-notice{margin-top:8px;padding:6px 8px;border-left:2px solid var(--app-border-light);color:var(--app-text-muted);font-size:12px}
 .execution-records{margin-top:10px;border-top:1px solid var(--app-border-light);font-size:11px;color:var(--app-text-muted)}
 .execution-records summary{cursor:pointer;padding:6px 0}.record-body>p{margin-bottom:5px}
@@ -114,6 +114,6 @@ async function copy(text) {
 .thinking-indicator{display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:var(--color-primary);vertical-align:middle}
 .actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;max-width:100%}.user .actions{justify-content:flex-end}
 .message-action{height:26px;padding:0 8px;font-size:11px;gap:4px}.message-action :deep(svg){width:12px;height:12px}
-.usage{border-left:1px solid var(--app-border-light);padding-left:8px;margin-left:2px;color:var(--app-text-muted);font-size:10px;line-height:1.6}
-.muted{font-size:10px;color:var(--app-text-muted);margin-top:6px}.message-error{font-size:11px;color:var(--color-destructive,#e16b6b);margin-top:7px}
+.usage{border-left:1px solid var(--app-border-light);padding-left:8px;margin-left:2px;color:var(--app-text-muted);font-size:11px;line-height:1.6}
+.muted{font-size:11px;color:var(--app-text-muted);margin-top:6px}.message-error{font-size:11px;color:var(--color-destructive,#e16b6b);margin-top:7px}
 </style>

@@ -66,11 +66,41 @@ async function openLink(event) {
 </template>
 
 <style scoped>
-.ai-markdown{min-width:0;line-height:1.7;overflow-wrap:anywhere}
+.ai-markdown{min-width:0;font-size:var(--app-font-body-size);line-height:1.6;overflow-wrap:anywhere}
 .ai-markdown :deep(.markstream-vue) {
-  /* Bridge renderer colors to the active application theme. */
+  /* Match Markdown typography and spacing to the compact message panel. */
+  --ms-text-body:var(--app-font-body-size);
+  --ms-text-h1:17px;
+  --ms-text-h2:15px;
+  --ms-text-h3:14px;
+  --ms-text-h4:13px;
+  --ms-text-h5:13px;
+  --ms-text-h6:13px;
+  --ms-text-label:var(--app-font-caption-size);
+  --ms-leading-body:1.6;
+  --ms-leading-h1:1.4;
+  --ms-leading-h2:1.4;
+  --ms-leading-h3:1.45;
+  --ms-flow-paragraph-y:.6em;
+  --ms-flow-list-y:.55em;
+  --ms-flow-list-item-y:.15em;
+  --ms-flow-table-y:.75em;
+  --ms-flow-table-cell:.35em .5em;
+  --ms-flow-blockquote-y:.65em;
+  --ms-flow-codeblock-y:.75em;
+  --ms-flow-hr-y:1em;
+  --ms-flow-heading-1-mb:.45em;
+  --ms-flow-heading-2-mt:.9em;
+  --ms-flow-heading-2-mb:.4em;
+  --ms-flow-heading-3-mt:.8em;
+  --ms-flow-heading-3-mb:.35em;
+  --ms-flow-heading-4-mt:.75em;
+  --ms-flow-heading-4-mb:.3em;
+  --ms-flow-heading-5-mt:.7em;
+  --ms-flow-heading-6-mt:.7em;
   color:inherit;
   font-size:inherit;
+  /* Bridge renderer colors to the active application theme. */
   --ms-background:var(--popover);
   --ms-foreground:var(--foreground);
   --ms-primary:var(--primary);

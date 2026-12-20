@@ -172,3 +172,15 @@
     padding-inline: 6px;
   }
 }
+
+@media (max-height: 420px) {
+  .management-dialog[data-slot="dialog-content"] {
+    max-height: calc(100dvh - 24px);
+    height: calc(100dvh - 24px);
+    padding: 12px;
+    gap: 8px;
+  }
+  .management-footer[data-slot="dialog-footer"] {
+    padding-top: 6px;
+  }
+}

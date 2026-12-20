@@ -468,7 +468,9 @@ onMounted(async () => {
     <header>
       <div class="assistant-heading">
         <strong>智能助手</strong>
-        <span v-if="workspaceName" class="assistant-workspace" :title="workspaceName">{{ workspaceName }}</span>
+        <TooltipHint v-if="workspaceName" :text="workspaceName">
+          <span class="assistant-workspace">{{ workspaceName }}</span>
+        </TooltipHint>
       </div>
       <div class="header-actions">
         <IconButton :icon="Plus" size="sm" :disabled="creating || loading" :aria-busy="creating" aria-label="新建对话" :action="() => safe(newConversation)" />
@@ -524,7 +526,9 @@ onMounted(async () => {
         </DropdownMenu>
       </div>
       <div v-if="attachedSkill" class="read-scope" aria-label="已选 Skill">
-        <span :title="attachedSkill.revision">@{{ attachedSkill.id }} · {{ attachedSkill.version }} · {{ attachedSkill.directory }}</span>
+        <TooltipHint :text="attachedSkill.revision">
+          <span>@{{ attachedSkill.id }} · {{ attachedSkill.version }} · {{ attachedSkill.directory }}</span>
+        </TooltipHint>
         <Button variant="ghost" size="sm" @click="draft = draft.replace(skillPrefix, '').trimStart()">移除 Skill</Button>
       </div>
       <section v-if="showSkills" class="skill-picker" aria-label="选择本地 Skill">
@@ -532,9 +536,11 @@ onMounted(async () => {
         <p v-if="skillLoading">正在读取 Skill…</p>
         <p v-else-if="skillError" role="alert">{{ skillError }}</p>
         <template v-else>
-          <Button v-for="skill in skillMatches" :key="skill.id" variant="ghost" size="sm" class="skill-option" :title="skill.description" @click="pickSkill(skill)">
-            @{{ skill.id }} · {{ skill.label }} · {{ skill.version }}
-          </Button>
+          <TooltipHint v-for="skill in skillMatches" :key="skill.id" :text="skill.description">
+            <Button variant="ghost" size="sm" class="skill-option" @click="pickSkill(skill)">
+              @{{ skill.id }} · {{ skill.label }} · {{ skill.version }}
+            </Button>
+          </TooltipHint>
           <p v-if="!skillMatches.length">没有匹配当前终端的 Skill。</p>
           <p v-if="skillCatalog" class="muted skill-directory">{{ skillCatalog.directory }}</p>
           <details v-if="skillCatalog?.issues.length"><summary>配置问题</summary><p v-for="issue in skillCatalog.issues" :key="issue">{{ issue }}</p></details>
@@ -544,9 +550,10 @@ onMounted(async () => {
         <textarea ref="composer" v-model="draft" aria-label="AI 消息" :placeholder="terminalTarget ? '输入问题或描述要完成的事，输入 @ 可选脚本…' : '输入问题，或粘贴代码和报错…'" rows="3" maxlength="128000" @keydown.enter.exact="if (!$event.isComposing) { $event.preventDefault(); safe(() => send()); }" />
         <div class="input-actions">
           <Button v-if="store.importingText" variant="ghost" size="sm" @click="cancelCapture">取消带入</Button>
-          <DropdownMenu v-model:open="captureMenuOpen" side="top" :side-offset="8" @close-auto-focus="closeCaptureFocus">
+          <DropdownMenu v-model:open="captureMenuOpen" side="top" :side-offset="8"
+            hint="从当前活动终端带入文字，可编辑后发送" @close-auto-focus="closeCaptureFocus">
             <template #trigger>
-              <Button v-show="!store.importingText" variant="ghost" size="sm" :disabled="loading || !canCapture || store.importingText" title="从当前活动终端带入文字，可编辑后发送">带入终端输出<ChevronDown :size="12" /></Button>
+              <Button v-show="!store.importingText" variant="ghost" size="sm" :disabled="loading || !canCapture || store.importingText">带入终端输出<ChevronDown :size="12" /></Button>
             </template>
             <DropdownMenuItem @select="captureOutput('visible')">当前可见区域</DropdownMenuItem>
             <DropdownMenuItem @select="captureOutput('recent')">最近 200 行</DropdownMenuItem>
@@ -589,7 +596,7 @@ onMounted(async () => {
 .skill-picker{display:grid;gap:4px;max-height:180px;overflow:auto;margin-bottom:6px;padding:8px;border:1px solid var(--app-border-dark);border-radius:8px;background:var(--app-bg-dialog);font-size:12px;overflow-wrap:anywhere}
 .skill-option{justify-content:flex-start;white-space:normal;text-align:left}.skill-directory{user-select:text}
 .ai-panel{height:100%;min-height:0;display:flex;flex-direction:column;container-type:size;overflow-y:auto;color:var(--app-text);font-size:12px}
-header{display:flex;flex:none;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-bottom:1px solid var(--app-panel-divider)}.header-actions{display:flex;flex:none;gap:4px}
+header{display:flex;flex:none;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-bottom:1px solid var(--app-panel-divider)}.header-actions{display:flex;flex:none;gap:4px}
 .messages{flex:1;min-height:28px;overflow:auto;padding:0 12px;scrollbar-gutter:stable}
 .message-content{min-height:100%}
 .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:100%;text-align:center;color:var(--app-text-muted);line-height:1.6;padding:24px 8px}.empty strong{color:var(--app-text);font-size:15px}
@@ -597,12 +604,12 @@ header{display:flex;flex:none;align-items:center;justify-content:space-between;g
 .is-maximized .message-content,.is-maximized .composer{max-width:760px;margin-inline:auto}
 .input-shell{border:1px solid var(--app-input-border);border-radius:10px;background:var(--app-input-bg)}.input-shell:focus-within{border-color:var(--app-focus-border)}
 textarea{display:block;width:100%;resize:vertical;max-height:min(200px,35cqh);min-height:64px;background:transparent;border:0;padding:8px 10px;color:var(--app-text);font-size:12px;outline:none}textarea::placeholder{color:var(--app-text-muted)}
-.input-actions{display:flex;align-items:center;gap:8px;padding:0 8px 8px}.model-container{position:relative;min-width:0;margin-left:auto}.model-toggle{display:flex;gap:5px;align-items:center;max-width:min(230px,100%)}.model-toggle span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.input-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:0 8px 8px}.model-container{position:relative;display:flex;justify-content:flex-end;flex:1 1 84px;min-width:0;max-width:230px;margin-left:auto}.model-toggle{display:flex;gap:5px;align-items:center;min-width:0;max-width:100%}.model-toggle span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .send{flex-shrink:0;background:var(--color-primary);color:var(--color-primary-foreground);border-radius:7px}.send:hover{background:var(--color-primary);filter:brightness(1.1)}
-.conversation-usage{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:10px;color:var(--app-text-muted);margin-top:8px;line-height:1.5}.cache-rate{border-left:1px solid var(--app-border-light);padding-left:8px}
+.conversation-usage{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:11px;color:var(--app-text-muted);margin-top:8px;line-height:1.5}.cache-rate{border-left:1px solid var(--app-border-light);padding-left:8px}
 .assistant-heading{display:flex;align-items:baseline;gap:8px;min-width:0}.assistant-heading strong{flex-shrink:0}.assistant-workspace{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--app-text-muted);font-size:11px}
 .selected{background:color-mix(in srgb,var(--color-primary) 12%,transparent)}
-.model-service-name{font-size:10px;color:var(--app-text-muted);padding:7px 8px}.model-option{justify-content:space-between}.model-option span{min-width:0;overflow-wrap:anywhere}.model-option small{display:block;color:var(--app-text-muted)}
+.model-service-name{font-size:11px;color:var(--app-text-muted);padding:7px 8px}.model-option{justify-content:space-between}.model-option span{min-width:0;overflow-wrap:anywhere}.model-option small{display:block;color:var(--app-text-muted)}
 
 .muted{font-size:11px;color:var(--app-text-muted);line-height:1.6}.error{margin:4px 12px;color:var(--color-destructive,#e16b6b);font-size:11px;max-height:64px;overflow:auto;overflow-wrap:anywhere}.background-status{padding:4px 12px;background:var(--app-btn-hover);font-size:11px;display:flex;align-items:center;gap:6px}
 .background-status span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -610,6 +617,11 @@ textarea{display:block;width:100%;resize:vertical;max-height:min(200px,35cqh);mi
 .composer-approval{display:flex;align-items:center;gap:8px;margin-bottom:6px;padding:2px 6px 2px 8px;border:1px solid var(--app-risk-warning-border);border-radius:8px}
 .composer-approval [role="status"]{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .approval-countdown{flex:none;color:var(--app-text-muted);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+
+@container (max-width: 320px) {
+  .send { margin-left: auto; }
+  .composer-approval { flex-wrap: wrap; }
+}
 
 @container (max-height: 360px) {
   header,.background-status,.composer{padding:4px 8px}

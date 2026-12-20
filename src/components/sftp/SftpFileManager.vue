@@ -13,6 +13,7 @@ import DialogTitle from '@/components/ui/dialog/DialogTitle.vue';
 import Input from '@/components/ui/input/Input.vue';
 import LoadingSpinner from '@/components/ui/loading-spinner/LoadingSpinner.vue';
 import { TooltipHint } from '@/components/ui/tooltip';
+import { createTooltipInteraction, TOOLTIP_DELAY, tooltipInteractionKey } from '@/components/ui/tooltip/tooltipInteraction';
 import { confirm } from '@/composables/useConfirm';
 import { toast } from '@/composables/useToast';
 import {
@@ -27,7 +28,7 @@ import {
   X
 } from '@lucide/vue';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, inject, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useFileSelection } from '@/composables/useFileSelection';
 import { useSftpNativeDrop } from '@/composables/useSftpNativeDrop';
 import { useSftpDirectory } from '@/composables/useSftpDirectory';
@@ -105,7 +106,7 @@ const renderedColumns = computed((previous) => {
   return previous && Object.keys(result).every((key) => result[key] === previous[key]) ? previous : result;
 });
 const fileListColumns = computed(() => [
-  `minmax(${FILE_NAME_MIN_WIDTH}px, 1fr)`,
+  'minmax(0, 1fr)',
   renderedColumns.value.size ? `${OPTIONAL_COLUMN_WIDTHS.size}px` : '',
   renderedColumns.value.modified ? `minmax(${OPTIONAL_COLUMN_WIDTHS.modified}px, 0.35fr)` : '',
   renderedColumns.value.permissions ? `${OPTIONAL_COLUMN_WIDTHS.permissions}px` : '',
@@ -258,6 +259,10 @@ const rowTooltipRef = ref(null);
 const rowTooltipNameRef = ref(null);
 const rowTooltipMetaRef = ref(null);
 const rowHoverContentCache = new WeakMap();
+const tooltipInteraction = inject(tooltipInteractionKey, null) || createTooltipInteraction();
+let rowTooltipTimer = null;
+let rowTooltipAnchor = null;
+let rowTooltipObserver = null;
 
 function rowHoverContent(item) {
   if (!item) return { name: '', meta: '' };
@@ -294,6 +299,12 @@ function rowHoverContent(item) {
 }
 
 function hideRowTooltip() {
+  clearTimeout(rowTooltipTimer);
+  rowTooltipTimer = null;
+  rowTooltipObserver?.disconnect();
+  rowTooltipObserver = null;
+  rowTooltipAnchor = null;
+  tooltipInteraction.release(hideRowTooltip);
   const tooltip = rowTooltipRef.value;
   if (!tooltip) return;
   tooltip.classList.remove('is-visible');
@@ -301,12 +312,41 @@ function hideRowTooltip() {
 }
 
 function showRowTooltip(event, item) {
+  hideRowTooltip();
+  if (event.pointerType === 'touch' || item?.__draftFolder) return;
+  const anchor = event.currentTarget;
+  tooltipInteraction.claim(hideRowTooltip);
+  rowTooltipAnchor = anchor;
+  rowTooltipTimer = setTimeout(() => {
+    rowTooltipTimer = null;
+    if (!tooltipInteraction.owns(hideRowTooltip) || !props.visible
+      || anchor !== rowTooltipAnchor || !anchor.isConnected || !anchor.matches(':hover')) {
+      hideRowTooltip();
+      return;
+    }
+    renderRowTooltip(anchor, item);
+  }, TOOLTIP_DELAY);
+  if (typeof IntersectionObserver !== 'undefined') {
+    rowTooltipObserver = new IntersectionObserver(([entry]) => {
+      if (entry?.target === rowTooltipAnchor && !entry.isIntersecting) hideRowTooltip();
+    });
+    rowTooltipObserver.observe(anchor);
+  }
+}
+
+function renderRowTooltip(anchorElement, item) {
   const tooltip = rowTooltipRef.value;
   const nameElement = rowTooltipNameRef.value;
   const metaElement = rowTooltipMetaRef.value;
-  if (!tooltip || !nameElement || !metaElement || item?.__draftFolder) return;
+  if (!tooltip || !nameElement || !metaElement || item?.__draftFolder) {
+    hideRowTooltip();
+    return;
+  }
   const content = rowHoverContent(item);
-  if (!content.name) return;
+  if (!content.name) {
+    hideRowTooltip();
+    return;
+  }
 
   nameElement.textContent = content.name;
   metaElement.textContent = content.meta;
@@ -314,7 +354,7 @@ function showRowTooltip(event, item) {
   tooltip.classList.add('is-visible');
   tooltip.setAttribute('aria-hidden', 'false');
 
-  const anchor = event.currentTarget.getBoundingClientRect();
+  const anchor = anchorElement.getBoundingClientRect();
   const tooltipRect = tooltip.getBoundingClientRect();
   const viewportMargin = 8;
   const gap = 5;
@@ -328,6 +368,8 @@ function showRowTooltip(event, item) {
   top = Math.round(Math.max(viewportMargin, top));
   tooltip.style.transform = `translate3d(${left}px, ${top}px, 0)`;
 }
+
+watch([() => props.sessionId, currentPath, listItems], hideRowTooltip);
 
 function handleBodyScroll(event) {
   hideRowTooltip();
@@ -1839,6 +1881,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   disposed = true;
+  hideRowTooltip();
   pendingFileDrag = null;
   cachePanelState();
   cancelCreateFolderDraft();
@@ -1958,7 +2001,7 @@ onUnmounted(() => {
                     @pointerdown="(event) => handleRowPointerDown(event, row.item)"
                     @pointermove="onFilePointerMove"
                     @pointerup="onFilePointerEnd"
-                    @pointercancel="onFilePointerEnd"
+                    @pointercancel="(event) => { hideRowTooltip(); onFilePointerEnd(event) }"
                     @lostpointercapture="onFilePointerEnd"
                     @click="(e) => handleRowClick(row.item, row.index, e)"
                     @dblclick="() => handleRowDoubleClick(row.item)">
@@ -2195,7 +2238,7 @@ onUnmounted(() => {
   min-height: 20px;
   align-items: center;
   gap: 6px;
-  line-height: 1;
+  line-height: var(--app-line-height-ui);
   cursor: pointer;
 }
 
@@ -2257,7 +2300,7 @@ onUnmounted(() => {
 
 .fm-row-tooltip span {
   color: var(--app-text-secondary);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .fm-actions :deep(.icon-button) {
@@ -2503,7 +2546,8 @@ onUnmounted(() => {
 .fm-inline-create-input {
   width: 100%;
   min-width: 0;
-  height: 24px;
+  height: 26px;
+  line-height: var(--app-line-height-ui);
   border: 1px solid color-mix(in srgb, var(--app-selection-bg) 72%, var(--app-border-shadow));
   border-radius: 6px;
   background: color-mix(in srgb, var(--app-input-bg) 92%, var(--app-bg-dialog));
@@ -2527,7 +2571,7 @@ onUnmounted(() => {
 
 .big-file-loading {
   flex: 1;
-  min-height: 360px;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2537,7 +2581,7 @@ onUnmounted(() => {
 
 .editor-shell {
   height: min(76vh, 760px);
-  min-height: min(620px, calc(100vh - 5rem));
+  min-height: min(620px, calc(100dvh - 36px));
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -2553,6 +2597,7 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--app-border-shadow, rgba(255, 255, 255, 0.08));
   font-family: var(--app-font-family);
   background: color-mix(in srgb, var(--app-bg-dialog) 96%, var(--app-text));
@@ -2560,7 +2605,7 @@ onUnmounted(() => {
 
 .editor-title-block {
   min-width: 0;
-  flex: 1 1 320px;
+  flex: 1 1 180px;
 }
 
 .editor-toolbar-meta,
@@ -2573,9 +2618,8 @@ onUnmounted(() => {
 .editor-toolbar-meta {
   flex: 0 1 auto;
   min-width: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   justify-content: flex-end;
-  overflow: hidden;
 }
 
 .editor-toolbar-actions {

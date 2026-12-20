@@ -1,4 +1,6 @@
 <script setup>
+import TooltipHint from '@/components/ui/tooltip/TooltipHint.vue';
+
 defineProps({ preview: { type: Object, required: true }, status: String });
 
 const phases = { check: '检查', change: '拟变更', verify: '验证', recovery: '恢复预案' };
@@ -10,7 +12,9 @@ const phases = { check: '检查', change: '拟变更', verify: '验证', recover
       <strong>SSH 部署计划</strong>
       <span role="status">{{ preview.plan ? '草稿待审阅' : status === 'streaming' ? '起草中' : '起草未完成' }}</span>
     </div>
-    <p :title="preview.target.id">目标：{{ preview.target.label }}</p>
+    <TooltipHint :text="preview.target.id">
+      <p>目标：{{ preview.target.label }}</p>
+    </TooltipHint>
     <template v-if="preview.plan">
       <div v-if="preview.plan.pendingInputs.length" class="pending-inputs">
         <strong>待核实</strong>
