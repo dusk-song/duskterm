@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/github/stars/dusk-song/duskterm?style=flat-square" alt="GitHub Stars" />
   <img src="https://img.shields.io/github/license/dusk-song/duskterm?style=flat-square" alt="License" />
-  <img src="https://img.shields.io/badge/version-2.0.3-6C63FF?style=flat-square" alt="Version 2.0.3" />
+  <img src="https://img.shields.io/badge/version-2.0.4-6C63FF?style=flat-square" alt="Version 2.0.4" />
   <img src="https://img.shields.io/badge/Tauri-2.x-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri" />
   <img src="https://img.shields.io/badge/Rust-stable-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/Vue-3.x-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue" />
@@ -184,6 +184,14 @@ pnpm desktop:build
 ```bash
 pnpm desktop:build:debug
 ```
+
+### 安装升级与版本发布
+
+- 已安装的 Windows 用户可直接运行新版 NSIS 安装包覆盖升级，原安装目录与用户配置会保留。
+- 已支持应用内更新的版本可从“帮助 → 关于 DuskTerm”检查版本、下载并重启安装。启动时自动检查可在该窗口关闭。
+- 正式发布前需在 GitHub 仓库 Actions Secrets 配置 `TAURI_SIGNING_PRIVATE_KEY`（更新私钥内容）、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（私钥密码）及 `GITEE_TOKEN`（具有 Gitee 发行版权限的访问令牌）。更新公钥已配置在 `src-tauri/tauri.conf.json`，后续版本必须继续使用对应私钥签名。
+- 推送版本 Tag 后，由发布工作流生成已签名安装包及 `latest.json`，创建 GitHub Release 草稿。确认并正式发布后，Gitee 镜像工作流同步附件及独立的更新清单；同步失败可通过该工作流的 `tag` 参数重试。Gitee 只托管发行版文件，不需要构建流水线。
+- Gitee 普通附件大小有限，超出限制的包继续通过 GitHub 提供。镜像清单只包含已经上传并验证的下载地址。
 
 ## ✅ 测试与检查
 

@@ -16,7 +16,7 @@ export function useToast() {
 
 function normalizeOptions(options, defaultType = 'info') {
   if (typeof options === 'string') {
-    return { message: options, type: defaultType, key: null, duration: DEFAULT_DURATION };
+    return { message: options, type: defaultType, key: null, duration: DEFAULT_DURATION, actions: [] };
   }
   const message = options?.content ?? options?.message ?? '';
   const requestedDuration = Number(options?.duration ?? DEFAULT_DURATION);
@@ -24,6 +24,7 @@ function normalizeOptions(options, defaultType = 'info') {
     message: String(message),
     type: options?.type || defaultType,
     key: options?.key ?? null,
+    actions: options?.actions ?? [],
     duration: Number.isFinite(requestedDuration) ? Math.max(0, requestedDuration) : DEFAULT_DURATION,
   };
 }
@@ -45,6 +46,7 @@ function addToast(raw, type = 'info', duration) {
       existing.message = opts.message;
       existing.type = opts.type;
       existing.duration = opts.duration;
+      existing.actions = opts.actions;
       existing.leaving = false;
       const existingIndex = toasts.value.findIndex((item) => item.id === existingId);
       if (existingIndex >= 0) {
@@ -76,7 +78,7 @@ function addToast(raw, type = 'info', duration) {
   }
 
   const id = ++_id;
-  toasts.value.push({ id, message: opts.message, type: opts.type, duration: opts.duration, leaving: false });
+  toasts.value.push({ id, message: opts.message, type: opts.type, duration: opts.duration, actions: opts.actions, leaving: false });
   if (opts.key !== null) {
     keyToId.set(opts.key, id);
     idToKey.set(id, opts.key);

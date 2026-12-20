@@ -33,6 +33,7 @@ const SessionList = defineAsyncComponent(() => import('./components/session/Sess
 const SessionModal = defineAsyncComponent(() => import('./components/session/SessionModal.vue'));
 const SessionOverview = defineAsyncComponent(() => import('./components/session/SessionOverview.vue'));
 const SettingsModal = defineAsyncComponent(() => import('./components/settings/SettingsModal.vue'));
+const AboutDialog = defineAsyncComponent(() => import('./components/app-shell/AboutDialog.vue'));
 const SyncInputModal = defineAsyncComponent(() => import('./components/terminal/SyncInputModal.vue'));
 const TerminalPanelManager = defineAsyncComponent(() => import('./components/terminal/TerminalPanelManager.vue'));
 const TiledPanel = defineAsyncComponent(() => import('./components/terminal/TiledPanel.vue'));
@@ -46,12 +47,13 @@ import { useTheme } from './composables/useTheme';
 import { useWindowInteraction } from './composables/useWindowInteraction';
 import { createSessionBooleanState, resolveFocusedSessionId } from './utils/sftpPanelState';
 import { useAiStore } from './stores/ai';
+import { useAppUpdateStore } from './stores/appUpdate';
 import { useSecurityStore } from './stores/security';
 import { useTransfersStore } from './stores/transfers';
 import { useSshStore } from './stores/ssh';
 import { useTunnelStore } from './stores/tunnels';
 import { isRedisProfile, useRedisStore } from './stores/redis';
-import { invokeCommand, listenEvent } from './utils/ipc';
+import { invokeCommand, isTauriRuntime, listenEvent } from './utils/ipc';
 import { normalizeMouseBindingEvent } from './utils/keybindings';
 import { loadMainUiSettings, normalizeMainUiSettings, saveMainUiSettings } from './utils/mainUi';
 import { getPreferenceDefaults, loadPreference } from './utils/preferences';
@@ -70,6 +72,7 @@ const tunnelStore = useTunnelStore();
 const redisStore = useRedisStore();
 const transferStore = useTransfersStore();
 const aiStore = useAiStore();
+const updateStore = useAppUpdateStore();
 const securityStore = useSecurityStore();
 watch(() => securityStore.isLocked, locked => {
   if (locked) void aiStore.suspend().catch(error => { aiStore.error = String(error); });
@@ -216,6 +219,13 @@ onApp('app:quit', () => { performQuit(); });
 // Settings
 const isSettingsVisible = ref(false);
 const isSettingsMounted = createOpenedMountState(isSettingsVisible);
+const isAboutVisible = ref(false);
+const isAboutMounted = createOpenedMountState(isAboutVisible);
+const hasActiveUpdateWork = computed(() => sshStore.sessions.length > 0
+  || Object.keys(redisStore.sessions).length > 0 || tunnelStore.runningCount > 0
+  || transferStore.activeCount > 0 || Boolean(aiStore.active));
+onApp('app:about', () => { isAboutVisible.value = true; });
+let updateCheckTimer = null;
 
 // Session Panel
 const showSessionModal = (sessionData = null) => {
@@ -781,19 +791,6 @@ function showHelpDialog() {
   });
 }
 
-function showAboutDialog() {
-  confirm({
-    title: '关于 DuskTerm',
-    content: h('div', { class: 'menu-help-dialog' }, [
-      h('p', 'DuskTerm'),
-      h('p', '基于 Tauri 2 + Vue 3 的桌面 SSH / SFTP 运维工具。'),
-      h('p', '当前项目包含会话管理、分屏终端、SFTP、隧道、桌宠与状态栏监控能力。')
-    ]),
-    okText: '关闭',
-    cancelText: '',
-  });
-}
-
 // Defer the single initial session read until after first paint. User-triggered
 // loads can finish first; the store's ifNeeded guard then avoids a second IPC.
 let initialSessionLoadHandle = null;
@@ -990,6 +987,7 @@ watch(backgroundActive, async (active) => {
 const desktopPetSettings = computed(() => mainUiSettings.value.desktopPet || {});
 const isAnyModalOpen = computed(() =>
   isSettingsVisible.value
+  || isAboutVisible.value
   || isSessionModalVisible.value
   || isTunnelModalVisible.value
   || isSyncInputVisible.value
@@ -1184,7 +1182,7 @@ const normalizeKeyEvent = (e) => {
 const handleGlobalKeydown = (e) => {
   if (e.defaultPrevented || e.isComposing) return;
   // 设置面板打开时不执行全局快捷键，避免录制快捷键时被已保存的绑定拦截
-  if (isSettingsVisible.value) return;
+  if (isSettingsVisible.value || isAboutVisible.value) return;
 
   // Fast-path: skip unmodified single keys — vast majority of keystrokes
   if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) return;
@@ -1237,7 +1235,7 @@ const mouseBindingAction = (event) => {
 
 const handleGlobalMousedown = (event) => {
   handledMouseBindingButton = null;
-  if (isSettingsVisible.value) return;
+  if (isSettingsVisible.value || isAboutVisible.value) return;
   const actionKey = mouseBindingAction(event);
   if (!actionKey || !keybindingActions[actionKey]) return;
   if (actionKey === 'sftpParentDirectory' && !event.target?.closest?.('.file-manager')) return;
@@ -1293,6 +1291,26 @@ const cleanupUnusedBackgroundResources = () => {
 };
 
 onMounted(async () => {
+  if (isTauriRuntime()) {
+    void updateStore.loadVersion();
+    updateCheckTimer = setTimeout(async () => {
+      if (!updateStore.autoCheck || updateStore.status !== 'idle') return;
+      const info = await updateStore.check();
+      if (!info || isAboutVisible.value || updateStore.status !== 'available') return;
+      toast.info({
+        key: 'app-update',
+        message: `发现新版本 v${info.version}`,
+        duration: 15000,
+        actions: [
+          { label: '立即更新', onClick: () => {
+            isAboutVisible.value = true;
+            void updateStore.download();
+          } },
+          { label: '稍后' },
+        ],
+      });
+    }, 1500);
+  }
   const unlistenSshHostkey = await listenEvent('ssh-hostkey-request', showHostkeyPrompt);
   const unlistenSftpHostkey = await listenEvent('sftp-hostkey-request', showHostkeyPrompt);
   unlistenSftpProgress = await listenEvent('sftp-progress', transferStore.applyProgress);
@@ -1323,6 +1341,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  if (updateCheckTimer !== null) clearTimeout(updateCheckTimer);
   if (dailyWelcomeTimer !== null) clearTimeout(dailyWelcomeTimer);
   finishWorkspaceResize?.();
   if (_measureWorkspaceRaf) cancelAnimationFrame(_measureWorkspaceRaf);
@@ -1498,6 +1517,7 @@ useWindowInteraction({ onResize: measureWorkspace });
 
       <!-- Settings Modal -->
       <SettingsModal v-if="isSettingsMounted" v-model:visible="isSettingsVisible" />
+      <AboutDialog v-if="isAboutMounted" v-model:visible="isAboutVisible" :active-work="hasActiveUpdateWork" />
 
       <SyncInputModal v-if="isSyncInputMounted" v-model:visible="isSyncInputVisible"
         :active-key="activeSftpWorkspaceId" :sync-channels="syncChannels"

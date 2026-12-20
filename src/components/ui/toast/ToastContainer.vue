@@ -3,7 +3,7 @@ import { useToast } from '@/composables/useToast';
 import { Check, CircleAlert, Info, LoaderCircle, TriangleAlert } from '@lucide/vue';
 import { computed } from 'vue';
 
-const { toasts } = useToast();
+const { toasts, toast } = useToast();
 const visibleToasts = computed(() => [...toasts.value].reverse());
 
 const toastToneMap = {
@@ -21,6 +21,11 @@ const toastIconMap = {
   warning: TriangleAlert,
   loading: LoaderCircle,
 };
+
+function runAction(id, action) {
+  toast.remove(id);
+  action.onClick?.();
+}
 </script>
 
 <template>
@@ -32,12 +37,20 @@ const toastIconMap = {
         <component :is="toastIconMap[t.type] || toastIconMap.info" class="toast-icon"
           :class="{ 'toast-icon--loading': t.type === 'loading' }" :size="15" :stroke-width="2.15" />
         <span class="toast-message">{{ t.message }}</span>
+        <div v-if="t.actions?.length" class="toast-actions">
+          <button v-for="action in t.actions" :key="action.label" type="button" @click="runAction(t.id, action)">
+            {{ action.label }}
+          </button>
+        </div>
       </div>
     </TransitionGroup>
   </div>
 </template>
 
 <style scoped>
+.toast-actions { display: flex; align-items: center; gap: 6px; pointer-events: auto; }
+.toast-actions button { border: 0; background: transparent; color: hsl(var(--primary)); font: inherit; cursor: pointer; padding: 0 2px; white-space: nowrap; }
+.toast-actions button:hover { text-decoration: underline; }
 .toast-viewport {
   display: flex;
   width: 100%;

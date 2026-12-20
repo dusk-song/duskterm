@@ -43,6 +43,12 @@ const PREFERENCE_DEFINITIONS = {
       enabled: true
     }
   },
+  appUpdate: {
+    storageKey: 'app-update-settings-v1',
+    defaults: {
+      autoCheck: true
+    }
+  },
   mainUi: {
     storageKey: 'main-ui-settings-v1',
     defaults: {

@@ -54,7 +54,10 @@ const menus = [
     { key: 'conn_disconnect_all', label: '断开所有', shortcut: 'Ctrl+Shift+D' },
     { key: 'conn_edit_session', label: '编辑当前会话...', shortcut: 'Ctrl+Alt+E' },
   ] },
-  { key: 'help', label: '帮助', items: [{ key: 'help_github', label: 'GitHub', shortcut: 'F1' }] },
+  { key: 'help', label: '帮助', items: [
+    { key: 'help_about', label: '关于 DuskTerm' },
+    { key: 'help_github', label: 'GitHub', shortcut: 'F1' },
+  ] },
 ];
 
 const openKey = ref('');

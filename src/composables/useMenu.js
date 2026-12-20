@@ -51,6 +51,7 @@ const menuHandlers = {
   'conn_edit_session': () => window.dispatchEvent(new CustomEvent('app:edit-active-session')),
 
   // Help
+  'help_about': () => window.dispatchEvent(new CustomEvent('app:about')),
   'help_github': () => { openUrl('https://github.com/dusk-song/DuskTerm').catch(() => { }); },
 };
 

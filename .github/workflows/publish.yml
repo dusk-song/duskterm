@@ -40,6 +40,18 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Verify update signing credentials
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" || -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]]; then
+            echo "::error::Configure TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD before publishing."
+            exit 1
+          fi
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -108,6 +120,8 @@ jobs:
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
           # 无 Apple Developer 证书时使用 ad-hoc 签名；
           # 后续有 Developer ID 证书和公证时再替换。
@@ -128,13 +142,13 @@ jobs:
             ## 注意事项
             - macOS 首次打开未正式签名的应用时，可能需要在“系统设置 → 隐私与安全性”中手动允许。
             - Windows 未配置代码签名证书前，首次运行可能出现 SmartScreen 提示。
+            - 已安装 DuskTerm 的用户可直接运行新版安装包覆盖升级。支持应用内更新的版本也可通过“帮助 → 关于 DuskTerm”检查更新。
 
           generateReleaseNotes: true
           releaseDraft: true
           prerelease: false
 
-          # 当前暂未启用 Tauri 自动更新时关闭；
-          # 后续接入 updater、签名密钥后再改为 true。
-          uploadUpdaterJson: false
-          uploadUpdaterSignatures: false
-          args: ${{ matrix.args }}
+          uploadUpdaterJson: true
+          uploadUpdaterSignatures: true
+          updaterJsonPreferNsis: true
+          args: ${{ matrix.args }} --config src-tauri/tauri.release.conf.json

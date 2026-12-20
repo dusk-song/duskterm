@@ -24,7 +24,14 @@ dist-ssr
 *.sln
 *.sw?
 .shared/
-.github/
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/publish.yml
+!.github/workflows/mirror-release.yml
+!.github/scripts/
+.github/scripts/*
+!.github/scripts/mirror_release.py
 .vscode/
 .claude/
 .superpowers/

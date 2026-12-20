@@ -6,6 +6,7 @@ use tauri::PhysicalSize;
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
 mod ai;
+mod app_update;
 mod background;
 mod connection_log;
 mod fileio;
@@ -27,16 +28,20 @@ async fn shutdown_app(app_handle: tauri::AppHandle) -> Result<(), String> {
     if SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
+    let result = cleanup_app(&app_handle).await;
+    app_handle.exit(0);
+    result
+}
+
+async fn cleanup_app(app_handle: &tauri::AppHandle) -> Result<(), String> {
     app_handle.state::<ai::AiState>().cancel_all();
     app_handle.state::<redis::RedisState>().shutdown().await;
     let supervisor = app_handle.state::<session::supervisor::SessionSupervisor>();
     let sftp_state = app_handle.state::<sftp::SftpAppState>();
     let tunnel_state = app_handle.state::<tunnel::TunnelState>();
-    let result = supervisor
+    supervisor
         .disconnect_all(sftp_state.inner().clone(), tunnel_state.inner().clone())
-        .await;
-    app_handle.exit(0);
-    result
+        .await
 }
 
 #[tauri::command]
@@ -56,6 +61,8 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(app_update::AppUpdateState::default())
         .manage(session::supervisor::SessionSupervisor::new())
         .manage(ssh::SshAppState::new())
         .manage(terminal_output::TerminalOutputState::default())
@@ -97,6 +104,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             exit_app,
+            app_update::check_app_update,
+            app_update::download_app_update,
+            app_update::install_app_update,
             redis::redis_save_profile,
             redis::redis_duplicate_profile,
             storage::record_session_connection,
