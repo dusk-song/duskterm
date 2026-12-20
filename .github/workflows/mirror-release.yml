@@ -21,11 +21,54 @@ jobs:
   mirror:
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Mirror signed release assets
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare release assets
+        id: prepare
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-        run: python3 .github/scripts/mirror_release.py
+        run: python3 .github/scripts/mirror_release.py prepare
+
+      - name: Upload release assets to Gitee
+        if: steps.prepare.outputs.upload_assets == 'true'
+        uses: nicennnnnnnlee/action-gitee-release@44b412edade0c837fb0ad7d73f4674ec07c8b722 # v2.0.0
+        with:
+          gitee_action: upload_asset
+          gitee_owner: lily-yushan
+          gitee_repo: DuskTerm
+          gitee_token: ${{ secrets.GITEE_TOKEN }}
+          gitee_release_id: ${{ steps.prepare.outputs.release_id }}
+          gitee_files: ${{ runner.temp }}/duskterm-release/upload/*
+          gitee_upload_retry_times: 3
+
+      - name: Prepare Gitee updater manifest
+        id: manifest
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 .github/scripts/mirror_release.py manifest
+
+      - name: Upload Gitee updater manifest
+        if: steps.manifest.outputs.upload_manifest == 'true'
+        uses: nicennnnnnnlee/action-gitee-release@44b412edade0c837fb0ad7d73f4674ec07c8b722 # v2.0.0
+        with:
+          gitee_action: upload_asset
+          gitee_owner: lily-yushan
+          gitee_repo: DuskTerm
+          gitee_token: ${{ secrets.GITEE_TOKEN }}
+          gitee_release_id: ${{ steps.prepare.outputs.release_id }}
+          gitee_file_name: latest.json
+          gitee_file_path: ${{ runner.temp }}/duskterm-release/latest.json
+          gitee_upload_retry_times: 3
+
+      - name: Publish verified Gitee release
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 .github/scripts/mirror_release.py publish
