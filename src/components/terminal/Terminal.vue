@@ -20,6 +20,7 @@ import { buildTerminalContext, supportsTerminalTextContext } from '@/utils/aiCon
 import { captureTerminalSnapshot } from '@/utils/terminalContextSnapshot';
 import { registerTerminalContextReader } from '@/utils/terminalContextReaders';
 import { TerminalSearch } from '@/utils/terminalSearch';
+import { SemanticHighlightAddon } from '@/utils/terminalSemanticHighlight';
 import { attachTerminalOutput, createTerminalOutput } from '@/utils/terminalOutput';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -55,7 +56,7 @@ import {
   replaceTerminalInputState,
   updateTerminalInputState,
 } from '@/utils/terminalCommandHistory';
-import { buildTerminalFontFamily, getTerminalTheme, loadTerminalThemeSettings } from '@/utils/terminalTheme';
+import { buildTerminalFontFamily, getTerminalSemanticColors, getTerminalTheme, loadTerminalThemeSettings } from '@/utils/terminalTheme';
 
 const props = defineProps({
   sessionId: {
@@ -980,6 +981,7 @@ const applyTerminalTheme = () => {
   };
   term.options.minimumContrastRatio = TERMINAL_MIN_CONTRAST_RATIO;
   term.options.theme = theme;
+  semanticHighlightAddon?.setColors(getTerminalSemanticColors(themeKey, isDark.value));
 
   const wrapper = terminalWrapperRef.value;
   if (wrapper) {
@@ -1928,6 +1930,7 @@ let searchUiToken = 0;
 let searchRevealToken = null;
 let searchFocusToken = 0;
 let searchAddon = null;
+let semanticHighlightAddon = null;
 const searchDecorations = {
   matchBackground: '#38516c',
   activeMatchBackground: '#65568d',
@@ -2476,6 +2479,7 @@ function handleLayoutDragging(event) {
 
 watch(() => props.active, (active) => {
   void setTerminalRenderer(active);
+  semanticHighlightAddon?.setActive(active);
   if (active) {
     scheduleSearchRefresh();
     searchAddon?.scheduleDecorations();
@@ -3115,6 +3119,14 @@ onMounted(async () => {
     });
   }
 
+  if (!isSerialSession.value) {
+    semanticHighlightAddon = new SemanticHighlightAddon({
+      active: props.active,
+      colors: getTerminalSemanticColors(terminalThemeSettings.value.theme, isDark.value),
+    });
+    term.loadAddon(semanticHighlightAddon);
+  }
+
   unregisterContextReader = registerTerminalContextReader(props.sessionId, async ({ mode, lines, signal }) => {
     const targetTerm = term;
     const source = terminalContextSource();
@@ -3165,6 +3177,8 @@ onMounted(async () => {
 onUnmounted(() => {
   unregisterContextReader?.();
   terminalDisposed = true;
+  semanticHighlightAddon?.dispose();
+  semanticHighlightAddon = null;
   cancelTerminalZoom();
   pendingLargePaste.value = null;
   processTerminalInput = null;

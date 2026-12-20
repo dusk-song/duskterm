@@ -209,6 +209,24 @@ function getTerminalTheme(themeKey, isDark = true) {
   return normalizeXtermTheme(terminalThemes[effectiveKey]?.theme || terminalThemes.duskWarm.theme);
 }
 
+export function getTerminalSemanticColors(themeKey, isDark = true) {
+  const theme = getTerminalTheme(themeKey, isDark);
+  const warm = resolveTerminalThemeKey(themeKey) === 'duskWarm';
+  const muted = isDark ? (warm ? '#a69e92' : '#a3abb8') : (warm ? '#6d655b' : '#626b77');
+  return {
+    error: theme.red,
+    warning: theme.yellow,
+    success: isDark && warm ? '#89bd89' : theme.green,
+    info: isDark && warm ? '#7cbbbf' : theme.cyan,
+    debug: muted,
+    ip: theme.blue,
+    url: theme.blue,
+    path: isDark && warm ? '#c5a3d7' : theme.magenta,
+    timestamp: muted,
+    quantity: isDark ? (warm ? '#dfa872' : '#ffae66') : '#8c511d',
+  };
+}
+
 function getTerminalThemeOptions() {
   return ['duskWarm', 'default'].map(key => ({
     key,
