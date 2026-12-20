@@ -69,10 +69,14 @@ def mirror_asset(release_id, token, name, data, urls):
     print(f"Verified {name}", flush=True)
 
 
-def mirror_manifest(manifest, urls):
+def mirror_manifest(manifest, urls, assets):
+    # tauri-action v1 uses the GitHub release asset API URL (ending in an ID).
+    # Also accept browser download URLs used by earlier versions of the action.
+    names_by_url = {asset[url_key]: name for name, asset in assets.items()
+                    for url_key in ("url", "browser_download_url")}
     platforms = {}
     for target, value in manifest["platforms"].items():
-        filename = unquote(PurePosixPath(urlparse(value["url"]).path).name)
+        filename = names_by_url.get(value["url"], unquote(PurePosixPath(urlparse(value["url"]).path).name))
         if filename in urls:
             platforms[target] = {**value, "url": urls[filename]}
         else:
@@ -131,7 +135,7 @@ def main():
         verified_urls[name] = urls[name]
 
     # Publish the manifest last with mirror-specific URLs and unchanged signatures.
-    data = (json.dumps(mirror_manifest(manifest, verified_urls), ensure_ascii=False, indent=2) + "\n").encode()
+    data = (json.dumps(mirror_manifest(manifest, verified_urls, assets), ensure_ascii=False, indent=2) + "\n").encode()
     mirror_asset(release_id, token, "latest.json", data, urls)
     gitee(f"/releases/{release_id}", token, method="PATCH", payload={
         "tag_name": tag,

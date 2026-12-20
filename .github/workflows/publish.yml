@@ -24,12 +24,12 @@ jobs:
           # macOS Apple Silicon：M1 / M2 / M3 / M4
           - name: macOS Apple Silicon
             platform: macos-latest
-            args: "--target aarch64-apple-darwin --bundles dmg"
+            args: "--target aarch64-apple-darwin --bundles app,dmg"
 
           # macOS Intel
           - name: macOS Intel
             platform: macos-latest
-            args: "--target x86_64-apple-darwin --bundles dmg"
+            args: "--target x86_64-apple-darwin --bundles app,dmg"
 
           # Linux x64：生成 .deb + .rpm + .AppImage
           - name: Linux x64
