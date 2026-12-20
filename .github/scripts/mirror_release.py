@@ -3,9 +3,11 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
-import uuid
-from pathlib import PurePosixPath
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -45,22 +47,50 @@ def attachments(release):
 
 
 def upload_asset(release_id, token, name, data):
-    boundary = uuid.uuid4().hex
-    content = (
-        f'--{boundary}\r\nContent-Disposition: form-data; name="access_token"\r\n\r\n{token}\r\n'
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n"
-    ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
-    gitee(f"/releases/{release_id}/attach_files", token, method="POST", body=content,
-          headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    # Upload from a file so curl can handle large multipart bodies and slow links.
+    # The token is sent through stdin and is not included in process arguments.
+    with tempfile.TemporaryDirectory(prefix="duskterm-mirror-") as directory:
+        path = Path(directory) / name
+        path.write_bytes(data)
+        config = (
+            f"form = {json.dumps('access_token=' + token)}\n"
+            f"form = {json.dumps(f'file=@{path};filename={name};type=application/octet-stream')}\n"
+        )
+        result = subprocess.run([
+            "curl", "--silent", "--show-error", "--http1.1",
+            "--connect-timeout", "30", "--max-time", "600", "--expect100-timeout", "15",
+            "--speed-limit", "1024", "--speed-time", "60",
+            "--config", "-", "--write-out", "\n%{http_code}",
+            f"{GITEE_API}/releases/{release_id}/attach_files",
+        ], input=config.encode(), capture_output=True)
+        body, _, status = result.stdout.rpartition(b"\n")
+        if result.returncode != 0 or status not in (b"200", b"201"):
+            reason = ""
+            try:
+                message = json.loads(body).get("message")
+                if message:
+                    reason = f": {str(message).replace(token, '***')}"
+            except (ValueError, AttributeError):
+                pass
+            raise RuntimeError(f"Upload {name} failed (curl {result.returncode}, HTTP {status.decode(errors='replace')}){reason}")
 
 
 def mirror_asset(release_id, token, name, data, urls):
     if name not in urls:
-        upload_asset(release_id, token, name, data)
-        urls.update(attachments(gitee(f"/releases/{release_id}", token)))
+        print(f"Uploading {name} ({len(data)} bytes)", flush=True)
+        for attempt in range(3):
+            try:
+                upload_asset(release_id, token, name, data)
+            except RuntimeError as error:
+                print(f"::warning::{error}", flush=True)
+            # An upload can succeed on the server before its response is lost.
+            urls.update(attachments(gitee(f"/releases/{release_id}", token)))
+            if name in urls:
+                break
+            if attempt < 2:
+                time.sleep(5 * (attempt + 1))
     if name not in urls:
-        raise RuntimeError(f"Gitee did not return a download URL for {name}")
+        raise RuntimeError(f"Gitee did not return a download URL for {name} after three attempts")
 
     # Verify that the public link works without a token and serves the original bytes.
     mirrored = request(urls[name])
@@ -119,7 +149,9 @@ def main():
     release_id = mirror["id"]
     urls = attachments(mirror)
     verified_urls = {}
-    for name, asset in assets.items():
+    # Mirror Windows first because it is the primary distribution channel.
+    ordered_assets = sorted(assets.items(), key=lambda item: ("-setup.exe" not in item[0], item[0]))
+    for name, asset in ordered_assets:
         if name == "latest.json":
             continue
         if asset["size"] > MAX_ATTACHMENT_SIZE:
