@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, ref, useId, watch } from 'vue';
-import { ChevronDown, ChevronRight, Folder, History, Pencil, Pin, Plus } from '@lucide/vue';
+import { ChevronDown, ChevronRight, Folder, History, Pencil, Pin, Plus, Trash2 } from '@lucide/vue';
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui';
 import { Button } from '@/components/ui/button';
 import Input from '@/components/ui/input/Input.vue';
@@ -11,7 +11,7 @@ import { useAiStore } from '@/stores/ai';
 
 const open = defineModel({ type: Boolean, required: true });
 const props = defineProps({ disabled: Boolean });
-const emit = defineEmits(['open-conversation', 'new-conversation']);
+const emit = defineEmits(['open-conversation', 'new-conversation', 'delete-conversation']);
 const store = useAiStore();
 const headingId = useId();
 const expanded = ref(new Set());
@@ -138,6 +138,7 @@ function closeFocus(event) {
               <TooltipHint :text="workspace.name">
                 <span class="history-label">{{ workspace.name }}</span>
               </TooltipHint>
+              <span v-if="groups.get(workspace.id)?.some(conversation => conversation.pendingCount)" class="pending-label">待核实</span>
             </button>
             <IconButton :icon="Plus" size="sm" :aria-label="`在「${workspace.name}」新建对话`" :action="() => navigate('new', workspace.id)" />
             <IconButton :icon="Pencil" size="sm" :disabled="busy" :aria-label="`重命名「${workspace.name}」`" :action="() => editWorkspace(workspace)" />
@@ -153,9 +154,16 @@ function closeFocus(event) {
                     :aria-current="conversation.id === store.current?.id ? 'true' : undefined"
                     @click="navigate('open', conversation.id)">{{ conversation.title }}</button>
                 </TooltipHint>
+                <Button v-if="conversation.pendingCount" variant="ghost" size="xs" class="pending-label"
+                  title="完成核实后可以删除"
+                  :aria-label="`查看「${conversation.title}」中待核实的操作`"
+                  @click="navigate('open', conversation.id)">待核实 {{ conversation.pendingCount }}</Button>
                 <Button v-if="store.workspaces.length > 1" variant="ghost" size="xs" :disabled="busy"
                   :aria-label="`移动「${conversation.title}」`"
                   @click="moving = moving === conversation.id ? null : conversation.id">移动</Button>
+                <IconButton v-if="!conversation.pendingCount" :icon="Trash2" size="sm"
+                  :disabled="busy || store.active?.conversationId === conversation.id"
+                  :aria-label="`删除「${conversation.title}」`" :action="() => emit('delete-conversation', conversation)" />
               </div>
               <Select v-if="moving === conversation.id" :disabled="busy" @update:model-value="id => moveConversation(conversation, id)">
                 <SelectTrigger size="sm" class="mb-1 mt-1 w-full min-w-0" aria-label="移动到工作区">
@@ -190,6 +198,7 @@ function closeFocus(event) {
 .workspace-toggle:focus-visible,.conversation-title:focus-visible{outline:none;box-shadow:var(--app-focus-shadow)}
 .history-entries{padding:1px 0 3px 22px}
 .conversation-title:hover{background:var(--app-btn-hover)}
+.pending-label{color:var(--color-amber-700,#9b5708);white-space:nowrap;flex-shrink:0}
 .history-empty,.history-error{padding:4px 6px;color:var(--app-text-muted)}
 .history-error{color:var(--color-destructive,#e16b6b)}
 </style>

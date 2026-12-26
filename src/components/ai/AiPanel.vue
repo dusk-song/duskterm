@@ -196,15 +196,37 @@ const turns = computed(() => {
   return all.filter(m => m.role === 'user').map(user => [user, ...(replies.get(user.id) || [])]);
 });
 const messages = computed(() => turns.value.slice(-visibleTurns.value).flat());
-const verificationMessages = computed(() => {
+const latestTaskMessages = computed(() => {
   const latest = new Map();
   for (const message of store.current?.messages || []) {
     if (message.task && !message.task.analysisOnly && message.status !== 'streaming') {
       latest.set(message.task.id, message);
     }
   }
-  return new Set([...latest.values()].filter(message => message.task.unknownSteps?.length).map(message => message.id));
+  return [...latest.values()];
 });
+const verificationMessages = computed(() => new Set(latestTaskMessages.value
+  .filter(message => message.task.unknownSteps?.length).map(message => message.id)));
+const tasksToVerify = computed(() => latestTaskMessages.value.filter(message => verificationMessages.value.has(message.id)));
+const pendingTargetConversation = ref(null);
+watch([() => props.visible, terminalTarget, () => store.conversations], async ([visible, target], _, onCleanup) => {
+  let stale = false;
+  onCleanup(() => { stale = true; });
+  pendingTargetConversation.value = null;
+  if (!visible || !target) return;
+  try {
+    const pending = await aiInvoke('ai_pending_target_conversation', { target });
+    if (!stale) pendingTargetConversation.value = pending;
+  } catch { /* A target that closed while the status was being read has no active banner. */ }
+}, { immediate: true });
+const otherPendingConversation = computed(() => {
+  const pending = pendingTargetConversation.value;
+  return pending?.conversationId !== store.current?.id ? pending : null;
+});
+const continuationMessages = computed(() => new Set(latestTaskMessages.value
+  .filter(({ task }) => !task.skill && ['waiting_input', 'paused', 'blocked', 'stopped', 'interrupted', 'failed',
+    'timed_out', 'budget_exhausted', 'summary_failed'].includes(task.status))
+  .map(message => message.id)));
 function firstVisibleMessage() {
   const viewport = scroller.value?.getBoundingClientRect();
   if (!viewport?.height || !messageContent.value) return null;
@@ -296,6 +318,14 @@ async function openConversation(id, { focus = true } = {}) {
   if (focus) await focusComposer(origin);
   return revision === navigation;
 }
+async function deleteConversation(conversation) {
+  if (store.active?.conversationId === conversation.id) return;
+  try {
+    await confirm({ title: '删除对话', content: `永久删除「${conversation.title}」及其消息？`, okText: '删除', danger: true });
+  } catch { return; }
+  await flushDrafts();
+  await store.deleteConversation(conversation.id);
+}
 async function showPendingApproval() {
   const approval = pendingApproval.value;
   if (!approval) return;
@@ -346,9 +376,10 @@ async function verifyDiagnosis(message) {
   } finally { verifying.value = false; }
 }
 
-async function send(regenerateId = null) {
+async function send(regenerateId = null, continuation = null) {
   const analyzeMessageId = regenerateId && store.current?.messages.find(message => message.id === regenerateId)?.task ? regenerateId : null;
-  if (sending.value || verifying.value || store.importingText || store.active || !store.selectedModel || (!regenerateId && !draft.value.trim())) return;
+  if (sending.value || verifying.value || store.importingText || store.active || !store.selectedModel
+    || (!regenerateId && !continuation && !draft.value.trim())) return;
   sending.value = true;
   const sourceId = store.current?.id;
   const sourceNavigation = navigation;
@@ -356,6 +387,13 @@ async function send(regenerateId = null) {
   try {
     const selectedId = store.selectedModelId;
     const target = terminalTarget.value;
+    if (continuation) {
+      if (!continuationMessages.value.has(continuation.message.id)) return;
+      if (target?.kind !== continuation.message.task.targetKind) {
+        throw new Error(`请打开「${continuation.message.task.target.label}」的终端后继续任务`);
+      }
+      if (continuation.message.task.question && !continuation.answer) return;
+    }
     const service = store.selectedModel.service;
     const recipient = modelRecipient(service);
     const confirmHistoryRecipient = !!store.current?.messages.length && (store.current.lastServiceId !== service.id
@@ -364,14 +402,14 @@ async function send(regenerateId = null) {
       const protocol = recipient.protocol === 'anthropic_messages' ? 'Anthropic Messages' : 'OpenAI Chat Completions';
       try { await confirm({ title: `发送到 ${service.name}？`, content: `接收端为 ${recipient.baseUrl}（${protocol}）。本次问题、有效历史对话、摘要及历史工具结果将发送到该接收端。`, okText: '发送' }); } catch { return; }
     }
-    const text = draft.value;
+    const text = continuation ? continuation.answer || '请继续检查原任务中尚未确认的事项。' : draft.value;
     if (!regenerateId && sshApprovalTarget.value) {
       const binding = sshApprovalBinding.value;
       if (binding?.context === sshApprovalContext.value && binding.pending) await sshApprovalChange;
       else if (binding?.context !== sshApprovalContext.value || !binding?.mode) await bindSshApproval();
     }
     let selectedSkill = null;
-    if (!regenerateId && target) {
+    if (!regenerateId && !continuation && target) {
       if (text.trim() === '@') throw new Error('请先选择要使用的 Skill');
       const skillId = skillPrefix.exec(text)?.[1];
       if (skillId) {
@@ -383,13 +421,19 @@ async function send(regenerateId = null) {
     if (navigation !== sourceNavigation || store.current?.id !== sourceId || store.selectedModelId !== selectedId
       || store.selectedModel?.service.id !== service.id || !sameModelRecipient(recipient, modelRecipient(store.selectedModel.service))
       || (!regenerateId && terminalTarget.value !== target)
+      || (continuation && !continuationMessages.value.has(continuation.message.id))
       || (selectedSkill && draft.value !== text)) return;
-    if (!regenerateId) draft.value = '';
+    if (!regenerateId && !continuation) draft.value = '';
     readingAnchor = null;
     followBottom.value = true;
     const taskIntent = { analyzeMessageId, confirmHistoryRecipient };
     if (!regenerateId) {
-      taskIntent.terminalTarget = target;
+      if (continuation) {
+        // The backend revalidates the actual connection identity before reusing evidence or granting tools.
+        taskIntent.continueDiagnosis = { messageId: continuation.message.id, rebindSessionId: target.id };
+      } else {
+        taskIntent.terminalTarget = target;
+      }
       if (terminalCmdDirectory.value) taskIntent.cmdDirectory = terminalCmdDirectory.value;
       if (selectedSkill) taskIntent.skill = { id: selectedSkill.id, revision: selectedSkill.revision };
     }
@@ -405,7 +449,7 @@ async function send(regenerateId = null) {
       }
     }
     // Validation failures before a persisted user message should retain the input.
-    if (!regenerateId && !accepted && navigation === sourceNavigation && store.current?.id === sourceId) draft.value ||= text;
+    if (!regenerateId && !continuation && !accepted && navigation === sourceNavigation && store.current?.id === sourceId) draft.value ||= text;
     if (!accepted && selectedSkill && draft.value === text) pickedSkill.value = selectedSkill;
   } finally { sending.value = false; }
 }
@@ -471,12 +515,16 @@ onMounted(async () => {
         <TooltipHint v-if="workspaceName" :text="workspaceName">
           <span class="assistant-workspace">{{ workspaceName }}</span>
         </TooltipHint>
+        <TooltipHint v-if="store.current?.title" :text="store.current.title">
+          <span class="assistant-workspace">{{ store.current.title }}</span>
+        </TooltipHint>
       </div>
       <div class="header-actions">
         <IconButton :icon="Plus" size="sm" :disabled="creating || loading" :aria-busy="creating" aria-label="新建对话" :action="() => safe(newConversation)" />
         <AiHistoryPopover v-model="historyOpen" :disabled="loading"
           @open-conversation="id => safe(() => openConversation(id))"
-          @new-conversation="id => safe(() => newConversation(id))" />
+          @new-conversation="id => safe(() => newConversation(id))"
+          @delete-conversation="conversation => safe(() => deleteConversation(conversation))" />
         <IconButton :icon="props.maximized ? Minimize2 : Maximize2" size="sm" :aria-label="maximized ? '恢复面板' : '工作区内最大化'" :action="() => $emit('maximize')" />
         <IconButton :icon="X" size="sm" aria-label="关闭面板" :action="() => $emit('close')" />
       </div>
@@ -499,9 +547,12 @@ onMounted(async () => {
           <div v-else-if="!messages.length" class="empty"><strong>有什么可以帮你？</strong><p>输入问题，或粘贴代码和报错。</p></div>
           <AiMessage v-for="message in messages" :key="message.id" :data-ai-message-id="message.id" :message="message"
             :request-id="generatingHere && message.status === 'streaming' ? store.active?.requestId : undefined"
-            :busy="!!store.active || sending || verifying" :can-verify="verificationMessages.has(message.id)"
-            :can-regenerate="message.role === 'assistant' && !message.deployment && message.replyTo === lastUserId && message.status !== 'streaming'"
-            @regenerate="safe(() => send(message.id))" @verified="safe(() => verifyDiagnosis(message))"
+            :busy="!!store.active || sending || verifying"
+            :can-continue="continuationMessages.has(message.id)"
+            :can-regenerate="message.role === 'assistant' && !message.deployment && message.replyTo === lastUserId
+              && message.status !== 'streaming' && message.task?.status !== 'waiting_input'"
+            @regenerate="safe(() => send(message.id))"
+            @continued="answer => safe(() => send(null, { message, answer }))"
             @select="safe(() => store.selectAnswer(message.id))" />
           <p v-if="generatingHere && ['context','started'].includes(store.active.stage)" class="muted" role="status">正在准备上下文，长会话可能需要调用模型生成摘要…</p>
         </template>
@@ -509,6 +560,18 @@ onMounted(async () => {
     </div>
     <p v-if="store.error" class="error" role="alert">{{ store.error }}</p>
     <div class="composer">
+      <div v-if="tasksToVerify.length || otherPendingConversation" class="verification-status" aria-label="待核实操作">
+        <div v-for="message in tasksToVerify" :key="message.id" class="verification-row">
+          <span>{{ message.task.target.label }} · {{ message.task.unknownSteps.length }} 项待核实</span>
+          <Button variant="outline" size="xs" :disabled="!!store.active || sending || verifying"
+            @click="safe(() => verifyDiagnosis(message))">核实结果</Button>
+        </div>
+        <div v-if="otherPendingConversation" class="verification-row">
+          <span>当前终端有待核实变更</span>
+          <Button variant="ghost" size="xs" :title="otherPendingConversation.title"
+            @click="safe(() => openConversation(otherPendingConversation.conversationId, { focus: false }))">查看待核实对话</Button>
+        </div>
+      </div>
       <div v-if="generatingHere && pendingApproval" class="composer-approval approval-status">
         <span role="status">等待审批 · {{ aiToolStepName(pendingApproval.tool) }}</span>
         <span v-if="approvalSeconds !== null" class="approval-countdown">{{ approvalSeconds }} 秒</span>
@@ -598,6 +661,9 @@ onMounted(async () => {
 .ai-panel{height:100%;min-height:0;display:flex;flex-direction:column;container-type:size;overflow-y:auto;color:var(--app-text);font-size:12px}
 header{display:flex;flex:none;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-bottom:1px solid var(--app-panel-divider)}.header-actions{display:flex;flex:none;gap:4px}
 .messages{flex:1;min-height:28px;overflow:auto;padding:0 12px;scrollbar-gutter:stable}
+.verification-status{max-height:96px;overflow:auto;margin-bottom:6px;padding:3px 0;border-bottom:1px solid var(--app-border-light);font-size:12px;color:var(--app-text-muted)}
+.verification-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 0}
+.verification-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .message-content{min-height:100%}
 .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:100%;text-align:center;color:var(--app-text-muted);line-height:1.6;padding:24px 8px}.empty strong{color:var(--app-text);font-size:15px}
 .composer{position:relative;flex:none;width:100%;padding:8px 12px}

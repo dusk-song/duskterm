@@ -182,6 +182,7 @@ export const useAiStore = defineStore('ai', {
       if (session(this).view === view && this.current?.id === conversationId) {
         this.current = { ...conversation, draft: this.current.draft };
       }
+      await this.loadList();
     },
     async waitForIdle() { await session(this).run; },
     async send(content, regenerateId = null, readGrant = null, execGrant = null, taskIntent = {}) {
@@ -303,7 +304,7 @@ export const useAiStore = defineStore('ai', {
           if (readGrant) await aiInvoke('ai_revoke_read_scope', { token: readGrant }).catch(() => {});
           if (execGrant) await aiInvoke('ai_revoke_exec_scope', { token: execGrant }).catch(() => {});
           flush();
-          if (!accepted && !regenerateId && !taskIntent.analyzeMessageId) {
+          if (!accepted && !regenerateId && !taskIntent.analyzeMessageId && !taskIntent.continueDiagnosis) {
             if (this.current?.id === conversationId) this.current.draft ||= content;
             else if (creating && local.view === view && !this.current) this.emptyDraft ||= content;
           }

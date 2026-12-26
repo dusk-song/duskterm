@@ -136,6 +136,7 @@ pub fn run() {
             ai::ai_bind_ssh_approval,
             ai::ai_probe,
             ai::ai_list_conversations,
+            ai::ai_pending_target_conversation,
             ai::ai_get_conversation,
             ai::ai_verify_task_results,
             ai::ai_create_workspace,

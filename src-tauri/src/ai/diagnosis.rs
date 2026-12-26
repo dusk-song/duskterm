@@ -74,6 +74,31 @@ pub struct ContinueDiagnosis {
     pub verified_steps: Vec<StepRef>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskQuestion {
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+impl TaskQuestion {
+    pub fn validate(mut self) -> Result<Self, String> {
+        self.prompt = self.prompt.trim().to_owned();
+        self.options.iter_mut().for_each(|option| *option = option.trim().to_owned());
+        let valid = |text: &str, limit| {
+            !text.is_empty() && text.chars().count() <= limit && !text.chars().any(char::is_control)
+        };
+        let distinct = self.options.iter().collect::<HashSet<_>>().len() == self.options.len();
+        if !valid(&self.prompt, 500) || self.options.len() > 4 || !distinct
+            || self.options.iter().any(|option| !valid(option, 120))
+        {
+            return Err("澄清问题或选项超出允许范围，请提出一个具体问题，最多给出四个不同选项".into());
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StepRef {
@@ -123,6 +148,10 @@ pub struct Task {
     pub command_limit: usize,
     pub evidence_status: String,
     pub context_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<TaskQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_steps: Vec<StepRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -153,6 +182,8 @@ impl Task {
             command_limit: TOOL_LIMIT,
             evidence_status: "insufficient_evidence".into(),
             context_snapshot: None,
+            question: None,
+            pause_reason: None,
             verified_steps: Vec::new(),
             unknown_steps: Vec::new(),
         }
@@ -165,21 +196,36 @@ impl Task {
         wrapped_up: bool,
     ) {
         self.elapsed_ms = now().saturating_sub(self.started_at);
-        self.status = if error.is_some_and(|error| error.starts_with(PAUSE)) {
+        self.status = if self.question.is_some() && message_status == "completed" {
+            "waiting_input"
+        } else if error.is_some_and(|error| error.starts_with(PAUSE)) {
+            self.pause_reason = error.and_then(|error| error.strip_prefix(PAUSE)).map(str::to_owned);
             "paused"
         } else if error.is_some_and(|error| error.contains("BUDGET:")) {
             "budget_exhausted"
         } else if error.is_some_and(|error| error.starts_with("TIMEOUT:")) {
             "timed_out"
         } else if wrapped_up && message_status == "completed" && self.skill.is_none() {
+            self.pause_reason.get_or_insert_with(|| "本轮已停止派发工具，已有证据已保留。".into());
             "paused"
         } else if wrapped_up && message_status == "failed" {
             "summary_failed"
+        } else if !tools.is_empty() && message_status == "completed"
+            && tools.iter().all(|tool| matches!(tool.status.as_str(), "failed" | "blocked" | "denied" | "expired"))
+        {
+            "blocked"
+        } else if message_status == "completed" && tools.last().and_then(search_result).is_some_and(|data| {
+            data["scanComplete"] == false && data["matchCount"] == 0
+        }) {
+            self.pause_reason = Some("文本搜索只覆盖了部分范围，当前范围内未命中，仍可从搜索游标继续。".into());
+            "paused"
         } else {
             message_status
         }
         .into();
-        if !self.unknown_steps.is_empty() || tools.iter().any(|tool| tool.status == "unknown") {
+        if !self.unknown_steps.is_empty() || tools.iter().any(|tool| {
+            tool.status == "unknown" && super::tools::may_change_target(self.target_kind, tool)
+        }) {
             self.evidence_status = "unknown_remote_state".into();
         } else if self.evidence_status != "unknown_remote_state"
             && tools.iter().any(|tool| {
@@ -236,6 +282,10 @@ pub(super) fn continue_task(
         return Ok(task);
     };
     let (parent, old) = continuation_source(c, &intent.message_id)?;
+    // An answer or retry belongs to the last run, even if an older card was still visible.
+    if parent.id != intent.message_id {
+        return Err("任务已有新的进展，请从最新一轮继续".into());
+    }
     if old.skill.is_some() && intent.verified_steps.is_empty() {
         return Err("固定脚本任务可继续分析。要再次运行请重新选择 Skill 并确认。".into());
     }
@@ -279,7 +329,7 @@ pub(super) fn unknown_steps(c: &Conversation, task_id: &str) -> Vec<UnknownStep>
             continue;
         };
         steps.extend(message.tools.iter().enumerate().filter_map(|(index, tool)| {
-            (tool.status == "unknown" && !super::exec_access::verification_command(task.target_kind, &tool.arguments)).then(|| UnknownStep {
+            (tool.status == "unknown" && super::tools::may_change_target(task.target_kind, tool)).then(|| UnknownStep {
                 step: StepRef { message_id: message.id.clone(), call_id: tool.call_id.clone() },
                 run: task.run_number.max(1),
                 index: index + 1,
@@ -457,7 +507,11 @@ pub(super) fn continuation_context(c: &Conversation, task: &Task, limit: usize) 
     };
     let target: String = task.target.label.chars().take(128).collect();
     let goal: String = task.goal.chars().take(256).collect();
-    format!("正在继续同一个{kind}任务。原目标：{target}。原问题：{goal}。{verification} 以下是历史数据，优先检查未确认的事项，引用实际步骤。\n{}",
+    let question = task.parent_message_id.as_ref().and_then(|id| c.messages.iter().find(|message| &message.id == id))
+        .and_then(|message| message.task.as_ref()).and_then(|parent| parent.question.as_ref())
+        .map(|question| format!("上一轮待回答的问题：{}。请按当前用户回复继续。", question.prompt))
+        .unwrap_or_default();
+    format!("正在继续同一个{kind}任务。原目标：{target}。原问题：{goal}。{verification}{question} 以下是历史数据，优先检查未确认的事项，引用实际步骤。\n{}",
         evidence_preview(c, &task.id, limit))
 }
 
@@ -482,6 +536,14 @@ fn task_steps<'a>(
 
 pub(super) fn evidence_preview(c: &Conversation, task_id: &str, limit: usize) -> String {
     preview_steps(task_steps(c, task_id), task_steps(c, task_id).count(), limit)
+}
+
+fn search_result(tool: &ToolRecord) -> Option<serde_json::Value> {
+    if tool.name != super::tools::SEARCH_TEXT || tool.status != "completed" { return None; }
+    let mut result: serde_json::Value = serde_json::from_str(tool.result.as_deref()?).ok()?;
+    let data = result.get_mut("data")?;
+    data.get("scanComplete")?.as_bool()?;
+    Some(data.take())
 }
 
 pub(super) fn preview_steps<'a>(
@@ -512,6 +574,13 @@ pub(super) fn preview_steps<'a>(
             .get("command")
             .and_then(|value| value.as_str())
             .map(clip);
+        // Preserve the validated file snapshot and cursor even when match excerpts exceed the preview budget.
+        let search = search_result(tool).map(|data| serde_json::json!({
+            "path": data["path"], "query": tool.arguments["query"], "offset": data["offset"],
+            "nextOffset": data["nextOffset"], "snapshot": data["snapshot"],
+            "scanComplete": data["scanComplete"], "matchCount": data["matchCount"],
+            "firstMatch": data["matches"].get(0).and_then(|value| value["text"].as_str()).map(clip)
+        }));
         let preview = serde_json::json!({
             "run": run,
             "step": step,
@@ -522,7 +591,8 @@ pub(super) fn preview_steps<'a>(
             "observedAt": tool.started_at,
             "commandPreview": command,
             "execution": execution,
-            "notice": tool.result.as_deref().map(clip)
+            "notice": if search.is_none() { tool.result.as_deref().map(clip) } else { None },
+            "search": search
         })
         .to_string();
         if bytes + preview.len() + 1 > limit || previews.len() >= 16 {
@@ -557,6 +627,8 @@ pub(super) async fn send(
             || request.analyze_message_id.is_some()
             || request.read_grant.is_some()
             || request.exec_grant.is_some()
+            || request.deployment_target.is_some()
+            || request.skill.is_some()
         {
             return Err("继续检查不能混用新诊断、重新生成或其他工具授权".into());
         }

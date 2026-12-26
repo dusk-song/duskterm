@@ -1,5 +1,6 @@
 //! Rig owns the tool loop, canonical call/result pairing and streaming.
 use super::diagnosis::{self, TargetKind};
+use super::environment;
 use super::{exec_access::ExecRun, provider, read_access::{AutomaticRead, ReadAccess}, types::*};
 use futures::{
     stream::{self, BoxStream},
@@ -38,24 +39,55 @@ const SYSTEM: &str = "你是 DuskTerm 智能助手。仅使用用户为本次问
 const SSH_COMMAND: &str = "execute_ssh_command";
 pub(super) const CMD_COMMAND: &str = "execute_local_cmd";
 pub(super) const TERMINAL_DIRECTORY: &str = "terminal_directory";
+pub(super) const SSH_ENVIRONMENT: &str = "inspect_ssh_environment";
 pub(super) const SKILL_COMMAND: &str = "run_registered_skill";
 const FIND_SKILL: &str = "find_registered_skills";
 const EXECUTE_SKILL: &str = "execute_registered_skill";
 const FIND_FILES: &str = "find_remote_files";
-const SEARCH_TEXT: &str = "search_remote_text";
+pub(super) const SEARCH_TEXT: &str = "search_remote_text";
 const TAIL_LOG: &str = "tail_remote_log";
+const ASK_USER: &str = "ask_user";
 const PREVIEW_EDIT: &str = "preview_remote_edit";
 pub(super) const APPLY_EDIT: &str = "apply_remote_edit";
 const TERMINAL_TASK_PROMPT: &str = include_str!("prompts/terminal-task.md");
 const AUTOMATIC_PROMPT: &str = include_str!("prompts/assistant.md");
-const CLARIFY_INTENT: &str = "执行会改变目标环境的操作前，判断用户要的交付物、变更范围、部署方式或访问范围是否明确。若有多种合理解释且选择会实质改变结果，或用户要求先讨论或看方案，先用聊天文本提出一个具体问题，给出建议选项及必要区别，然后结束本轮，等待用户选择或明确委托。此时不可在同一轮调用任何依赖该选择的变更工具，即使已启用自动执行。环境检查可以判断方案是否可行，不能代替用户选择。直接相关的只读检查、目标明确的操作以及不影响结果的实现细节可以继续，无需额外询问。";
+const CLARIFY_INTENT: &str = "先用相关、已授权的只读检查核实可观察的事实。若缺少只能由用户回答的信息，或者用户必须选择会实质改变结果的目标、范围或方案，单独调用 ask_user 等待回答；未提供该工具时用聊天文本提问。选项只列实际存在的分歧。回答前暂停依赖该选择的动作。用户要求先讨论或看方案时，展示方案后等待明确指示再执行。用原任务和用户回复继续，回答问题不会授予执行或读取权限。";
 
 fn is_remote_read(name: &str) -> bool {
     matches!(name, ListDirectory::NAME | ReadText::NAME | StatPath::NAME | FIND_FILES | SEARCH_TEXT | TAIL_LOG)
 }
 
 pub(super) fn is_observation(name: &str) -> bool {
-    name == TERMINAL_DIRECTORY || is_remote_read(name)
+    matches!(name, TERMINAL_DIRECTORY | SSH_ENVIRONMENT) || is_remote_read(name)
+}
+
+pub(super) fn may_change_target(kind: TargetKind, tool: &ToolRecord) -> bool {
+    !is_observation(&tool.name) && !super::exec_access::verification_command(kind, &tool.arguments)
+}
+
+struct AskUser;
+
+impl Tool for AskUser {
+    const NAME: &'static str = ASK_USER;
+    type Args = diagnosis::TaskQuestion;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "向用户提出一个会影响任务下一步的问题。单独调用，应用保存问题并等待用户回答。".into()
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{
+            "prompt":{"type":"string","minLength":1,"maxLength":500},
+            "options":{"type":"array","maxItems":4,"items":{"type":"string","minLength":1,"maxLength":120}}
+        },"required":["prompt"],"additionalProperties":false})
+    }
+
+    async fn call(&self, _: &mut ToolContext, _: Self::Args) -> Result<String, Self::Error> {
+        // The model-turn hook pauses before dispatch, including any sibling calls.
+        Err(ToolExecutionError::refused("请由应用提交澄清问题"))
+    }
 }
 
 fn edit_schema(name: &str) -> Value {
@@ -76,6 +108,8 @@ pub(super) struct ReadArgs {
     pub query: Option<String>,
     #[serde(default)]
     pub timestamp_prefix: Option<String>,
+    #[serde(default)]
+    pub snapshot: Option<super::read_access::SearchSnapshot>,
 }
 
 fn parameters() -> Value {
@@ -89,6 +123,12 @@ fn search_parameters(name: &str) -> Value {
         schema["required"] = json!(["path","query"]);
     } else {
         schema["properties"]["timestamp_prefix"] = json!({"type":"string","maxLength":32,"description":"可选行首时间前缀，例如 2026-11-13 或 2026-11-13T14:"});
+    }
+    if name == SEARCH_TEXT {
+        schema["properties"]["limit"] = json!({"type":"integer","minimum":1,"maximum":4194304,"description":"本次最多扫描的字节数，默认 4 MiB"});
+        schema["properties"]["snapshot"] = json!({"type":"object","properties":{
+            "size":{"type":"integer","minimum":0},"modifiedAt":{"type":"integer","minimum":0}
+        },"required":["size","modifiedAt"],"additionalProperties":false});
     }
     schema
 }
@@ -107,6 +147,13 @@ fn cmd_parameters() -> Value {
 
 fn directory_parameters() -> Value {
     json!({"type":"object","properties":{"action":{"type":"string","enum":["current","change","list"]},"path":{"type":"string","maxLength":4096}},"required":["action"],"additionalProperties":false})
+}
+
+fn environment_parameters() -> Value {
+    json!({"type":"object","properties":{
+        "topic":{"type":"string","enum":["clock","services","filesystems","service_uptime"]},
+        "query":{"type":"string","maxLength":128,"description":"services 可选筛选单元名；service_uptime 必填服务名、JAR 名或部署绝对路径"}
+    }, "required":["topic"], "additionalProperties":false})
 }
 
 pub(super) fn replay_history(
@@ -134,6 +181,7 @@ pub(super) fn replay_history(
                 SSH_COMMAND => exec_parameters(),
                 CMD_COMMAND => cmd_parameters(),
                 TERMINAL_DIRECTORY => directory_parameters(),
+                SSH_ENVIRONMENT => environment_parameters(),
                 SKILL_COMMAND => json!({"type":"object","additionalProperties":{"type":"string"}}),
                 FIND_SKILL => skill_query_schema(),
                 EXECUTE_SKILL => skill_invocation_schema(),
@@ -201,7 +249,7 @@ read_tool!(
     "查询路径属性，不读取文件内容。无需 offset 或 limit。"
 );
 read_tool!(FindFiles, "find_remote_files", "在指定目录按名称搜索条目，不递归。offset 为扫描起点，limit 为最多返回条目（默认50，最多100）。");
-read_tool!(SearchText, "search_remote_text", "对指定 UTF-8 文本从 offset 起搜索字面关键词。每页最多扫描 16384 字节，按 nextOffset 继续。页边界有重叠，可能返回重复或部分行。");
+read_tool!(SearchText, "search_remote_text", "在指定 UTF-8 文件中搜索字面关键词，一次扫描最多 4 MiB。结果含已扫描区间、命中数及片段。scanComplete 表示从本次 offset 已扫到文件末尾；未扫完时传回 nextOffset 和 snapshot 继续。前段未命中不足以判断整份文件无匹配。");
 read_tool!(TailLog, "tail_remote_log", "从指定 UTF-8 日志末尾读取最多 limit 字节（默认8192，最多16384），可按 query 和行首 timestamp_prefix 筛选。用 previousOffset 作为 offset 查看更早内容。筛选以完整行为单位。若 skippedPartialLine 为 true，可提高 limit 并用原 offset 重读该页。");
 
 pub(super) enum Delta {
@@ -213,6 +261,7 @@ pub(super) enum Delta {
     Usage(Usage),
     Call,
     Model(String),
+    Question(diagnosis::TaskQuestion),
     Final { text: String, history: Vec<RigMessage> },
 }
 
@@ -244,6 +293,26 @@ struct ExecTool<const LOCAL: bool> {
     access: ExecRun,
     calls: Calls,
     events: Events,
+}
+
+struct SshEnvironment(ExecTool<false>);
+
+impl Tool for SshEnvironment {
+    const NAME: &'static str = SSH_ENVIRONMENT;
+    type Args = environment::Probe;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "读取当前 SSH 主机的环境事实。clock 查询本地时间，services 列出 systemd 单元，filesystems 查看挂载用量。service_uptime 按服务名、JAR 名或部署路径查 Linux 可见进程，返回匹配依据、PID、启动时间和已运行秒数。coverage 标明查询范围是否完整。".into()
+    }
+
+    fn parameters(&self) -> Value { environment_parameters() }
+
+    async fn call(&self, context: &mut ToolContext, probe: Self::Args) -> Result<String, Self::Error> {
+        let command = probe.command().map_err(ToolExecutionError::refused)?;
+        self.0.call(context, command).await
+    }
 }
 
 struct SkillTool {
@@ -526,7 +595,7 @@ impl RunAccess {
                     super::diagnosis::preamble(exec.kind())
                 };
                 if exec.unresolved_change() {
-                    prompt.push_str("\n当前目标有待核实的变更。只能执行应用允许的只读检查，后续变更须等用户在原消息核实结果。");
+                    prompt.push_str("\n当前目标有待核实的变更。可执行应用允许的只读检查。后续变更须等用户使用待核实对话底部的核实入口，聊天选项无法更新核实状态。");
                 }
                 prompt
             })
@@ -580,13 +649,11 @@ impl RunAccess {
     }
 }
 
-fn query_failed(record: &mut ToolRecord, error: &str) {
-    record.status = "failed".into();
-    record.result = Some(error.to_owned());
-}
-
 async fn reject_query(mut record: ToolRecord, error: String, calls: &Calls, events: &Events) -> DispatchAction {
-    query_failed(&mut record, &error);
+    if record.status != "blocked" {
+        record.status = "failed".into();
+    }
+    record.result = Some(error.clone());
     match publish(record, calls, events, false).await {
         Ok(()) => DispatchAction::skip(error),
         Err(error) => DispatchAction::stop(error),
@@ -859,6 +926,24 @@ impl AgentHook for Policy {
         ) {
             return ModelTurnAction::stop("回答达到输出限制或被服务中断，请调整预算后重试");
         }
+        if let Some(question) = event.content.iter().find_map(|item| match item {
+            rig::message::AssistantContent::ToolCall(call) if call.function.name.as_str() == ASK_USER => Some(call),
+            _ => None,
+        }) {
+            if !self.access.diagnostic() || self.access.exec.as_ref().is_some_and(|exec| exec.skill().is_some()) {
+                return ModelTurnAction::stop("本次任务未启用结构化澄清");
+            }
+            let question = serde_json::from_value::<diagnosis::TaskQuestion>(Value::Object(question.function.arguments.clone()))
+                .map_err(|_| "澄清问题参数不符合工具定义".to_owned())
+                .and_then(diagnosis::TaskQuestion::validate);
+            let question = match question {
+                Ok(question) => question,
+                Err(error) => return ModelTurnAction::stop(error),
+            };
+            // Stop the entire batch before dispatch so its other actions cannot run ahead of the answer.
+            let _ = self.events.send(Ok(Delta::Question(question)));
+            return ModelTurnAction::stop("等待用户回答任务问题");
+        }
         ModelTurnAction::continue_run()
     }
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -897,6 +982,9 @@ impl AgentHook for Policy {
         let access = self.access.exec.as_ref();
         let skill = access.and_then(ExecRun::skill);
         let exec = access.filter(|exec| {
+            if name == SSH_ENVIRONMENT {
+                return exec.kind() == TargetKind::Ssh && exec.is_terminal_task() && skill.is_none();
+            }
             name == if skill.is_some() {
                 SKILL_COMMAND
             } else if exec.kind() == TargetKind::Cmd {
@@ -932,6 +1020,15 @@ impl AgentHook for Policy {
                     arguments = skill.audit(proposal, arguments);
                 }
                 result
+            } else if name == SSH_ENVIRONMENT {
+                serde_json::from_str::<environment::Probe>(raw)
+                    .map_err(|_| "SSH 环境查询参数无效".to_owned())
+                    .and_then(|probe| {
+                        let command = probe.command()?;
+                        arguments = json!({"topic":probe.topic,"query":probe.query,"command":command.command,
+                            "purpose":command.purpose,"recipient":self.access.recipient});
+                        Ok(command)
+                    })
             } else {
                 serde_json::from_str(raw).map_err(|_| "命令参数不符合契约，未执行".to_owned())
             };
@@ -982,11 +1079,28 @@ impl AgentHook for Policy {
                 Ok(path) => path,
                 Err(error) => return reject_query(record, error, &self.calls, &self.events).await,
             };
-            match read.scope(&path) {
+            let scope = match read.scope(&path) {
+                Ok(None) if !preview_edit => read.reuse_directory(&path).await,
+                scope => scope,
+            };
+            match scope {
                 Ok(Some(scope)) => record.root = scope.root,
                 Ok(None) => {
+                    let discovery = matches!(name, ListDirectory::NAME | FIND_FILES);
+                    if discovery && read.needs_discovery_location(&path) {
+                        let question = diagnosis::TaskQuestion {
+                            prompt: "已经检查了两处目录范围。接下来要查新的位置，请提供项目目录、日志目录或更具体的服务名。".into(),
+                            options: Vec::new(),
+                        };
+                        let _ = self.events.send(Ok(Delta::Question(question)));
+                        return DispatchAction::stop("等待用户补充查找范围");
+                    }
                     record.root = path.clone();
-                    record.arguments["recipient"] = json!(read.recipient);
+                    // Approval cannot make a path that fails SFTP boundary validation readable.
+                    if let Err(error) = read.preflight(&path).await {
+                        return reject_query(record, error, &self.calls, &self.events).await;
+                    }
+                    record.arguments["recipient"] = json!(read.recipient());
                     let directory = path.rsplit_once('/')
                         .map(|(parent, _)| parent)
                         .filter(|parent| parent.trim_start_matches('/').contains('/'))
@@ -1000,7 +1114,8 @@ impl AgentHook for Policy {
                         Ok(false) => return DispatchAction::stop(super::diagnosis::WRAP_UP),
                         Err(error) => return DispatchAction::stop(error),
                     }
-                    if let Err(error) = read.authorize(record.root.clone()).await {
+                    let reuse_directory = discovery || directory.is_some_and(|parent| parent == record.root.as_str());
+                    if let Err(error) = read.authorize(record.root.clone(), reuse_directory, discovery).await {
                         return reject_query(record, error, &self.calls, &self.events).await;
                     }
                     record.status = "running".into();
@@ -1012,7 +1127,7 @@ impl AgentHook for Policy {
         if let Some(edits) = self.access.edits.as_ref().filter(|_| apply_edit) {
             let Some(exec) = access else { return DispatchAction::stop("当前连接不可用") };
             if exec.unresolved_change() {
-                return reject_query(record, "存在未核实的变更，请在原操作记录确认已核实后再修改文件".into(), &self.calls, &self.events).await;
+                return reject_query(record, "存在未核实的变更，请先在待核实对话底部核实结果，再修改文件".into(), &self.calls, &self.events).await;
             }
             let Ok(args) = serde_json::from_str::<ApplyEditArgs>(raw) else {
                 return reject_query(record, "编辑预览标识无效".into(), &self.calls, &self.events).await;
@@ -1055,7 +1170,14 @@ impl AgentHook for Policy {
             };
         }
         if let Some((exec, args)) = exec.zip(exec_args) {
-            let approval = match exec.command_directory(&args) {
+            if exec.unresolved_change() && may_change_target(exec.kind(), &record) {
+                record.status = "blocked".into();
+                let reason = "命令未派发。当前目标有待核实的变更。可以继续使用已授权的结构化只读工具，或提交应用允许的只读核实命令。";
+                return reject_query(record, reason.into(), &self.calls, &self.events).await;
+            }
+            // Machine-level observations run in the login directory, independent of the task's working directory.
+            let directory = if name == SSH_ENVIRONMENT { Ok(None) } else { exec.command_directory(&args) };
+            let approval = match directory {
                 Ok(directory) => exec.approve(args, directory, record.clone(), &self.calls, &self.events).await,
                 Err(error) if exec.kind() == TargetKind::Ssh && exec.skill().is_none() && exec.check_live().is_ok() => {
                     return reject_query(record, error, &self.calls, &self.events).await;
@@ -1123,7 +1245,7 @@ impl AgentHook for Policy {
             let mut calls = self.calls.lock().unwrap();
             let Some(record) = calls.get_mut(&id.to_string()) else { return OutcomeAction::proceed(); };
             let result = event.tool_result();
-            if record.execution.is_none()
+            if (record.execution.is_none() && record.status != "blocked")
                 || matches!(record.status.as_str(), "running" | "approved")
             {
                 record.status = if result.is_some_and(|result| result.is_success()) {
@@ -1270,6 +1392,9 @@ fn stream_inner(
             .tool(StatPath(read));
     }
     if let Some(exec) = &access.exec {
+        if access.diagnostic() && exec.skill().is_none() {
+            registry = registry.tool(AskUser);
+        }
         if let Some(skill) = exec.skill() {
             registry = registry.tool(SkillTool {
                 access: exec.clone(), schema: skill.schema(), calls: calls.clone(), events: tx.clone(),
@@ -1277,6 +1402,11 @@ fn stream_inner(
         } else {
             if exec.is_terminal_task() {
                 registry = registry.tool(TerminalDirectory(exec.clone()));
+                if !local {
+                    registry = registry.tool(SshEnvironment(ExecTool::<false> {
+                        access: exec.clone(), calls: calls.clone(), events: tx.clone(),
+                    }));
+                }
             }
             registry = if local {
                 registry.tool(ExecTool::<true> {

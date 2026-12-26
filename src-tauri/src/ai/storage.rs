@@ -92,7 +92,7 @@ impl Database {
                     m.status = "interrupted".into();
                     if let Some(task) = &mut m.task {
                         task.status = "interrupted".into();
-                        if m.tools.iter().any(|tool| tool.status == "unknown") {
+                        if m.tools.iter().any(|tool| tool.status == "unknown" && super::tools::may_change_target(task.target_kind, tool)) {
                             task.evidence_status = "unknown_remote_state".into();
                         }
                     }
@@ -155,7 +155,9 @@ impl Database {
             .map_err(db_error)?
             .collect::<Result<_, _>>().map_err(db_error)?;
         let conversations = self.connection
-            .prepare("SELECT id,title,updated_at,workspace_id FROM conversations ORDER BY updated_at DESC,id")
+            .prepare("SELECT c.id,c.title,c.updated_at,c.workspace_id,
+                (SELECT COUNT(*) FROM pending_target_changes p WHERE p.conversation_id=c.id)
+                FROM conversations c ORDER BY c.updated_at DESC,c.id")
             .map_err(db_error)?
             .query_map([], |r| {
                 Ok(ConversationInfo {
@@ -163,6 +165,7 @@ impl Database {
                     title: r.get(1)?,
                     updated_at: r.get::<_, i64>(2)?.max(0) as u64,
                     workspace_id: r.get(3)?,
+                    pending_count: r.get::<_, i64>(4)?.max(0) as usize,
                 })
             })
             .map_err(db_error)?
@@ -339,7 +342,7 @@ impl Database {
             let uncertain = tool.status == "unknown" || tool.execution.as_ref().is_some_and(|execution| {
                 matches!(execution.outcome.as_str(), "dispatching" | "running") && !execution.has_exit_status()
             });
-            if uncertain && !super::exec_access::verification_command(task.target_kind, &tool.arguments) {
+            if uncertain && super::tools::may_change_target(task.target_kind, tool) {
                 connection.execute("INSERT INTO pending_target_changes VALUES(?1,?2,?3,?4,?5)",
                     params![id, message.id, tool.call_id, task.target_kind.as_str(), identity],
                 ).map_err(db_error)?;
@@ -384,6 +387,15 @@ impl Database {
         Ok(None)
     }
 
+    pub fn pending_target_conversation(&self, kind: TargetKind, identity: &str) -> Result<Option<PendingConversation>, String> {
+        self.connection.query_row(
+            "SELECT c.id,c.title FROM pending_target_changes p JOIN conversations c ON p.conversation_id=c.id
+             WHERE p.target_kind=?1 AND p.target_identity=?2 ORDER BY c.updated_at DESC,c.id LIMIT 1",
+            params![kind.as_str(), identity],
+            |row| Ok(PendingConversation { conversation_id: row.get(0)?, title: row.get(1)? }),
+        ).optional().map_err(db_error)
+    }
+
     fn pending_steps(&self, id: &str) -> Result<HashSet<StepRef>, String> {
         self.connection.prepare("SELECT message_id,call_id FROM pending_target_changes WHERE conversation_id=?1")
             .map_err(db_error)?
@@ -398,7 +410,7 @@ impl Database {
 
     pub fn check_delete_messages(&self, id: &str, message_ids: &[&str]) -> Result<(), String> {
         if self.pending_steps(id)?.iter().any(|step| message_ids.contains(&step.message_id.as_str())) {
-            return Err("该消息有待核实的变更，请先在原消息核实结果".into());
+            return Err("该消息有待核实的变更，请先在对话底部核实结果".into());
         }
         Ok(())
     }
@@ -423,7 +435,7 @@ impl Database {
     }
     pub fn delete(&self, id: &str) -> Result<(), String> {
         if !self.pending_steps(id)?.is_empty() {
-            return Err("该对话有待核实的变更，请先在原消息核实结果".into());
+            return Err("该对话有待核实的变更，请先在对话底部核实结果".into());
         }
         self.connection
             .execute("DELETE FROM conversations WHERE id=?1", [id])

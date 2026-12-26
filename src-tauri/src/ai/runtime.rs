@@ -83,7 +83,14 @@ fn transcript(c: &Conversation, follow_up: Option<&str>) -> Vec<RigMessage> {
                 let text = serde_json::to_string(preview).unwrap_or_default();
                 messages.push(RigMessage::assistant(text));
             } else if answer.tool_history.is_empty() {
-                messages.push(RigMessage::assistant(&answer.content));
+                let mut text = answer.content.clone();
+                if let Some(question) = answer.task.as_ref().and_then(|task| task.question.as_ref()) {
+                    if !text.trim().is_empty() { text.push_str("\n\n"); }
+                    text.push_str(&question.prompt);
+                }
+                if !text.trim().is_empty() {
+                    messages.push(RigMessage::assistant(text));
+                }
             } else {
                 messages.extend(answer.tool_history.clone());
             }
@@ -366,6 +373,43 @@ async fn context(
     Ok(result)
 }
 
+fn short_title(text: &str) -> String {
+    text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default()
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '`' | '"' | '“' | '”' | '《' | '》'))
+        .chars().filter(|c| !c.is_control()).take(26).collect::<String>().trim().to_owned()
+}
+
+async fn generate_title(state: &AiState, model: &DynModel<Completion>, config: &ModelConfig, service: &Service, question: &str) -> Option<String> {
+    let mut config = config.clone();
+    config.max_output_tokens = config.max_output_tokens.min(96);
+    config.thinking_mode = "disabled".into();
+    let excerpt: String = question.chars().take(500).collect();
+    let prompt = format!("首条问题，仅供命名：\n{excerpt}");
+    let request = provider::configure_request(
+        CompletionRequest::new(prompt).max_tokens(config.max_output_tokens).preamble(
+            "用与用户相同的语言概括首条问题，生成一个简短的会话标题。保留核心对象和动作，中文不超过 20 字。只输出一行标题，不回答问题，不加引号、编号或说明。",
+        ), &config, service,
+    ).ok()?;
+    let mut record = state.call_log.guard(state.start_call("title", service, Some(&config)));
+    let response = tokio::time::timeout(Duration::from_secs(4), model.call(request)).await;
+    match response {
+        Ok(Ok(response)) => {
+            state.finish_call(&mut record.record, "completed", None, provider::usage(&response), provider::reasoning_chars(&response));
+            if response.tool_calls().next().is_some() { return None; }
+            let title = short_title(&response.text());
+            (!title.is_empty() && !super::diagnosis::has_raw_tool_markup(&title)).then_some(title)
+        }
+        Ok(Err(error)) => {
+            state.finish_call(&mut record.record, "failed", Some(provider::error(error)), Usage::default(), 0);
+            None
+        }
+        Err(_) => {
+            state.finish_call(&mut record.record, "failed", Some("TIMEOUT: 生成会话标题超时".into()), Usage::default(), 0);
+            None
+        }
+    }
+}
+
 pub(super) async fn send_with_app(
     state: AiState,
     request_data: SendRequest,
@@ -441,7 +485,7 @@ pub(super) async fn send_with_app(
                 if read_access.as_ref().zip(exec_access.as_ref()).is_some_and(|(read,exec)|read.target!=exec.target()) {
                     return Err("读取和命令提议必须绑定同一 SSH 目标".into());
                 }
-                let mut terminal_notices: Vec<_> = terminal_notice.into_iter().collect();
+                let terminal_notices: Vec<_> = terminal_notice.into_iter().collect();
                 let mut diagnostic_task = if let Some(target) = &request_data.diagnosis_target {
                     let exec = exec_access.take()
                         .filter(|exec| exec.target() == target.id && exec.kind() == target.kind)
@@ -452,11 +496,8 @@ pub(super) async fn send_with_app(
                     let mut task = super::diagnosis::continue_task(&c, &request_data, target, exec.identity())?;
                     task.automatic |= request_data.terminal_target.is_some();
                     let pending = db.pending_target_change(target.kind, exec.identity(), &c.id, &task.verified_steps)?;
-                    if let Some(title) = &pending {
-                        if request_data.skill.is_some() {
-                            return Err(format!("当前目标有待核实的变更，请在「{title}」的原消息核实结果后再运行固定脚本。"));
-                        }
-                        terminal_notices.push(format!("当前目标有待核实的变更，本次仅允许只读检查。请在「{title}」的原消息核实结果。"));
+                    if let Some(title) = pending.as_ref().filter(|_| request_data.skill.is_some()) {
+                        return Err(format!("当前目标有待核实的变更，请在「{title}」底部核实结果后再运行固定脚本。"));
                     }
                     let unresolved = !task.unknown_steps.is_empty() || pending.is_some();
                     let mut exec = exec.diagnostic(unresolved);
@@ -480,7 +521,7 @@ pub(super) async fn send_with_app(
                 } else {
                     if let Some(exec) = &exec_access {
                         if let Some(title) = db.pending_target_change(exec.kind(), exec.identity(), &c.id, &[])? {
-                            return Err(format!("当前目标有待核实的变更，请在「{title}」的原消息核实结果。"));
+                            return Err(format!("当前目标有待核实的变更，请在「{title}」底部核实结果。"));
                         }
                     }
                     None
@@ -540,7 +581,8 @@ pub(super) async fn send_with_app(
                         return Err("CONTEXT_LIMIT: 当前问题过长，请缩减终端文本或调整模型窗口与输出预算；草稿已保留".into());
                     }
                     if c.messages.is_empty() {
-                        c.title = text.chars().take(32).collect();
+                        let fallback = short_title(text);
+                        if !fallback.is_empty() { c.title = fallback; }
                     }
                     let user = new_message("user", text.to_string());
                     let id = user.id.clone();
@@ -612,6 +654,7 @@ pub(super) async fn send_with_app(
         Some(&config),
     ));
     let mut api_started = None;
+    let mut title_model = None;
     let mut usage_reserved = false;
     let mut checkpoint_task: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
     let mut wrapped_up = false;
@@ -639,6 +682,7 @@ pub(super) async fn send_with_app(
             provider::credential(&current)
         })).await?;
         let model = provider::model(&service, &config, &key)?;
+        if request_data.workspace_id.is_some() { title_model = Some(model.clone()); }
         emit(
             &channel,
             &request_data,
@@ -699,9 +743,14 @@ pub(super) async fn send_with_app(
                     }
                 }
                 let automatic_read = if automatic && exec.kind() == super::diagnosis::TargetKind::Ssh && exec.skill().is_none() {
+                    let task = c.messages[index].task.as_ref().unwrap();
+                    let target = super::read_access::TaskReadTarget {
+                        conversation_id: c.id.clone(), task_id: task.id.clone(), ssh_target: exec.target().into(),
+                        service_id: service.id.clone(), recipient: request_data.recipient.clone(),
+                    };
                     let read = app.as_ref().ok_or_else(|| "终端应用状态不可用".to_owned())
                         .and_then(|app| super::read_access::AutomaticRead::new(
-                            app, exec.clone(), request_data.recipient.base_url.clone(),
+                            app, exec.clone(), target, state.task_read_approvals.clone(), &request_data.content,
                         ));
                     match read {
                         Ok(read) => Some(read),
@@ -753,6 +802,11 @@ pub(super) async fn send_with_app(
                 };
                 let Some(item) = next else { break };
                 if diagnostic && item.as_ref().is_err_and(|error| error == super::diagnosis::WRAP_UP || error.starts_with("BUDGET:") || error.starts_with("CONTEXT_LIMIT:")) {
+                    if let Err(error) = &item {
+                        if error != super::diagnosis::WRAP_UP {
+                            c.messages[index].task.as_mut().unwrap().pause_reason = Some(error.to_owned());
+                        }
+                    }
                     wrapped_up = true;
                     break;
                 }
@@ -894,6 +948,12 @@ pub(super) async fn send_with_app(
                     Delta::Model(model) => {
                         c.messages[index].actual_model_id = Some(model);
                     }
+                    Delta::Question(question) => {
+                        let task = c.messages[index].task.as_mut().ok_or("当前请求缺少可恢复的任务")?;
+                        task.question = Some(question);
+                        finished = true;
+                        break;
+                    }
                     Delta::Usage(usage) => {
                         let stats = c.ensure_usage_stats();
                         if pending_calls > 0 {
@@ -990,7 +1050,9 @@ pub(super) async fn send_with_app(
             if !finished {
                 return Err("工具对话流提前结束，未形成完整回答".into());
             }
-            if c.messages[index].content.trim().is_empty() {
+            if c.messages[index].content.trim().is_empty()
+                && !c.messages[index].task.as_ref().is_some_and(|task| task.question.is_some())
+            {
                 return Err("EMPTY: 模型未返回最终文本".into());
             }
             c.messages[index].elapsed_ms =
@@ -1206,10 +1268,13 @@ pub(super) async fn send_with_app(
             .and_then(|error| error.strip_prefix(super::diagnosis::PAUSE)) {
             message.error = Some(reason.to_owned());
         }
-        if automatic && message.tools.is_empty() && message.task.as_ref().is_some_and(|task| task.parent_message_id.is_none() && task.skill.is_none()) {
+        if automatic && message.tools.is_empty() && message.task.as_ref().is_some_and(|task| {
+            task.parent_message_id.is_none() && task.skill.is_none() && task.question.is_none() && task.pause_reason.is_none()
+        }) {
             message.task = None;
         }
     }
+    record.record.task_status = c.messages[index].task.as_ref().map(|task| task.status.clone());
     state.finish_call(
         &mut record.record,
         status,
@@ -1222,6 +1287,15 @@ pub(super) async fn send_with_app(
     }
     if completed {
         c.messages[index].active = true;
+        if let Some(model) = title_model {
+            // A failed or skipped title request leaves the first-question fallback intact.
+            let title = tokio::select! {
+                biased;
+                _ = cancelled.changed() => None,
+                title = generate_title(&state, &model, &config, &service, &request_data.content) => title,
+            };
+            if let Some(title) = title { c.title = title; }
+        }
     } else if request_data.regenerate_id.is_some() {
         // Failed regeneration does not silently replace the last good answer.
         let reply = c.messages[index].reply_to.clone();

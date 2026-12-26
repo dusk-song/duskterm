@@ -5,6 +5,7 @@ mod compatibility;
 mod config;
 mod diagnosis;
 mod deployment;
+mod environment;
 mod exec_access;
 mod provider;
 mod read_access;
@@ -29,6 +30,7 @@ pub struct AiState {
     active: Arc<Mutex<Option<Active>>>,
     call_log: Arc<call_log::CallLog>,
     read_grants: read_access::Grants,
+    task_read_approvals: Arc<read_access::TaskReadApprovals>,
     read_epoch: Arc<std::sync::atomic::AtomicU64>,
     exec_grants: exec_access::Grants,
     approvals: exec_access::Approvals,
@@ -48,6 +50,7 @@ impl AiState {
             active: Arc::new(Mutex::new(None)),
             call_log: Arc::new(call_log::CallLog::new(path)),
             read_grants: Default::default(),
+            task_read_approvals: Default::default(),
             read_epoch: Default::default(),
             exec_grants: Default::default(),
             approvals: Default::default(),
@@ -102,6 +105,7 @@ impl AiState {
             protocol: service.protocol.clone(),
             parameters,
             status: "running".into(),
+            task_status: None,
             elapsed_ms: 0,
             usage: Usage::default(),
             reasoning_chars: 0,
@@ -138,6 +142,7 @@ impl AiState {
         if let Ok(mut grants) = self.read_grants.lock() {
             grants.clear();
         }
+        self.task_read_approvals.clear();
         if let Ok(active) = self.active.lock() {
             if let Some(active) = &*active {
                 let _ = active.cancel.send(true);
@@ -565,6 +570,14 @@ pub async fn ai_list_conversations(
         .blocking(move |state| state.with_db(|db| db.history()))
         .await
 }
+
+#[tauri::command]
+pub async fn ai_pending_target_conversation(
+    state: State<'_, AiState>, app: tauri::AppHandle, target: diagnosis::RequestTarget,
+) -> Result<Option<PendingConversation>, String> {
+    let identity = exec_access::target_identity(app, target.id, target.kind)?;
+    state.blocking(move |state| state.with_db(|db| db.pending_target_conversation(target.kind, &identity))).await
+}
 #[tauri::command]
 pub async fn ai_get_conversation(
     state: State<'_, AiState>,
@@ -650,7 +663,9 @@ pub async fn ai_delete_conversation(state: State<'_, AiState>, id: String) -> Re
     state
         .blocking(move |state| {
             let _idle = state.idle_for(&id)?;
-            state.with_db(|db| db.delete(&id))
+            state.with_db(|db| db.delete(&id))?;
+            state.task_read_approvals.remove_conversation(&id);
+            Ok(())
         })
         .await
 }

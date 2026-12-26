@@ -414,6 +414,7 @@ pub struct ConversationInfo {
     pub title: String,
     pub updated_at: u64,
     pub workspace_id: String,
+    pub pending_count: usize,
 }
 
 #[derive(Serialize)]
@@ -426,6 +427,13 @@ pub struct AiWorkspace {
 pub struct ConversationHistory {
     pub workspaces: Vec<AiWorkspace>,
     pub conversations: Vec<ConversationInfo>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingConversation {
+    pub conversation_id: String,
+    pub title: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -532,6 +540,8 @@ pub struct CallRecord {
     pub protocol: Protocol,
     pub parameters: serde_json::Value,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
     pub elapsed_ms: u64,
     pub usage: Usage,
     pub reasoning_chars: usize,

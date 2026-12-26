@@ -3,27 +3,30 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Copy, RotateCcw } from '@lucide/vue';
 import { Button } from '@/components/ui/button';
 import IconButton from '@/components/common/IconButton.vue';
-import { formatTokens } from '@/utils/ai';
+import { aiToolStepName, formatTokens } from '@/utils/ai';
 import { toast } from '@/composables/useToast';
 import AiMarkdown from './AiMarkdown.vue';
 import AiToolSteps from './AiToolSteps.vue';
 import AiDiagnosticTask from './AiDiagnosticTask.vue';
 import AiDeploymentPlan from './AiDeploymentPlan.vue';
 
-const props = defineProps({ message: Object, canRegenerate: Boolean, canVerify: Boolean, busy: Boolean, requestId: String });
+const props = defineProps({ message: Object, canRegenerate: Boolean, canContinue: Boolean, busy: Boolean, requestId: String });
 const streaming = computed(() => props.message.status === 'streaming');
 const isThinking = computed(() => streaming.value
   && !!props.message.reasoning && (props.message.phase ? props.message.phase === 'reasoning' : !props.message.content));
 const thinkingChoice = ref(null);
-const recordsChoice = ref(null);
-const sawApproval = ref(false);
-const thinkingOpen = computed(() => thinkingChoice.value ?? streaming.value);
+const recordsOpen = ref(false);
 const hasError = computed(() => ['stopped', 'interrupted', 'failed'].includes(props.message.status));
 const hasRecords = computed(() => !!(props.message.tools?.length || props.message.task?.contextSnapshot));
-const waitingApproval = computed(() => !!props.requestId && streaming.value
-  && props.message.tools?.some(tool => tool.status === 'waiting_approval'));
-const recordsOpen = computed(() => waitingApproval.value || (recordsChoice.value ?? (streaming.value && sawApproval.value)));
 const showAnswer = computed(() => !!props.message.content && !(hasError.value && props.message.tools?.length));
+const thinkingOpen = computed(() => thinkingChoice.value ?? (streaming.value && !hasRecords.value && !showAnswer.value));
+const liveStepIndex = computed(() => {
+  const tools = props.message.tools || [];
+  const waiting = tools.findIndex(tool => tool.status === 'waiting_approval');
+  return waiting >= 0 ? waiting : tools.length - 1;
+});
+const liveStep = computed(() => props.message.tools?.[liveStepIndex.value]);
+const previousStep = computed(() => props.message.tools?.[liveStepIndex.value - 1]);
 const activity = computed(() => {
   if (props.message.deployment) return '正在起草部署计划…';
   if (props.message.task?.status === 'summarizing') return '正在整理已取得的结果…';
@@ -46,14 +49,15 @@ function scrollReasoning() {
 }
 watch(() => props.message.id, () => {
   thinkingChoice.value = null;
-  recordsChoice.value = null;
-  sawApproval.value = waitingApproval.value;
+  recordsOpen.value = false;
   followReasoning.value = true;
 });
-watch(waitingApproval, waiting => { if (waiting) sawApproval.value = true; }, { immediate: true });
+watch(streaming, active => {
+  if (!active) { thinkingChoice.value = null; recordsOpen.value = false; }
+});
 watch([() => props.message.reasoning, thinkingOpen], scrollReasoning, { flush: 'post' });
 onBeforeUnmount(() => { if (reasoningFrame !== null) cancelAnimationFrame(reasoningFrame); });
-defineEmits(['regenerate', 'select', 'verified']);
+defineEmits(['regenerate', 'select', 'continued']);
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); toast.success('已复制'); }
   catch { toast.error('复制失败，请手动选择文本'); }
@@ -73,11 +77,17 @@ async function copy(text) {
       <template v-else>
         <AiMarkdown v-if="showAnswer" :content="message.content" :streaming="message.status === 'streaming'" />
         <p v-if="hasError" class="message-error">{{ message.error || '本轮未生成完整结论。' }}</p>
-        <p v-for="notice in message.terminalNotices" :key="notice" class="terminal-notice" role="status">{{ notice }}</p>
+        <p v-for="notice in (message.terminalNotices || []).filter(text => !text.startsWith('当前目标有待核实的变更，本次仅允许只读检查。'))"
+          :key="notice" class="terminal-notice" role="status">{{ notice }}</p>
         <AiDiagnosticTask v-if="message.task && message.status !== 'streaming'" :task="message.task"
-          :busy="busy" :can-verify="canVerify" :has-error="hasError" @verified="$emit('verified')" />
-        <details v-if="hasRecords" class="execution-records" :open="recordsOpen">
-          <summary @click.prevent="!waitingApproval && (recordsChoice = !recordsOpen)">执行记录<template v-if="message.tools?.length"> · {{ message.tools.length }} 步</template></summary>
+          :busy="busy" :can-continue="canContinue" :has-error="hasError" @continued="$emit('continued', $event)" />
+        <div v-if="streaming && liveStep" class="live-records" aria-label="当前执行步骤">
+          <div v-if="previousStep" class="previous-step" aria-hidden="true"><span>{{ liveStepIndex }} · {{ aiToolStepName(previousStep) }}</span></div>
+          <AiToolSteps :key="liveStep.callId" :tools="[liveStep]" :step-offset="liveStepIndex" compact
+            :request-id="requestId" :message-id="message.id" />
+        </div>
+        <details v-else-if="!streaming && hasRecords" class="execution-records" :open="recordsOpen">
+          <summary @click.prevent="recordsOpen = !recordsOpen">执行记录<template v-if="message.tools?.length"> · {{ message.tools.length }} 步</template></summary>
           <div v-if="recordsOpen" class="record-body">
             <p v-if="message.task?.target">目标 {{ message.task.target.label || message.task.target.id }}</p>
             <p v-if="message.task?.directory">任务目录 {{ message.task.directory }}</p>
@@ -109,6 +119,9 @@ async function copy(text) {
 .terminal-notice{margin-top:8px;padding:6px 8px;border-left:2px solid var(--app-border-light);color:var(--app-text-muted);font-size:12px}
 .execution-records{margin-top:10px;border-top:1px solid var(--app-border-light);font-size:11px;color:var(--app-text-muted)}
 .execution-records summary{cursor:pointer;padding:6px 0}.record-body>p{margin-bottom:5px}
+.live-records{margin-top:8px}
+.previous-step{height:.7rem;overflow:hidden;display:flex;align-items:flex-end;margin:0 0 3px;padding:0 9px;color:var(--app-text-muted);font-size:11px;mask-image:linear-gradient(transparent,#000)}
+.previous-step span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .record-body pre{font:inherit;white-space:pre-wrap;max-height:200px;overflow:auto}
 .thinking{margin-bottom:10px;color:var(--app-text-muted);font-size:12px}.thinking summary{cursor:pointer;padding:3px 0}.thinking pre{white-space:pre-wrap;font:inherit;line-height:1.7;border-left:2px solid var(--app-border-light);padding:8px 12px;max-height:360px;overflow:auto}
 .thinking-indicator{display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:var(--color-primary);vertical-align:middle}

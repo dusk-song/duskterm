@@ -267,6 +267,10 @@ fn bind_target(
     Ok((Backend::Ssh(open), live, identity))
 }
 
+pub(super) fn target_identity(app: tauri::AppHandle, target: String, kind: TargetKind) -> Result<String, String> {
+    bind_target(app, target, kind).map(|(_, _, identity)| identity)
+}
+
 pub(super) fn take(
     state: &AiState,
     request: &SendRequest,
@@ -414,7 +418,7 @@ impl DiagnosticBudget {
             return Ok(());
         }
         if self.unresolved_change {
-            return Err("存在结果未知的变更。可继续执行受限只读检查，核实后请在原消息确认，再提出变更命令".into());
+            return Err("存在结果未知的变更。可继续执行受限只读检查。变更前请到待核实对话底部确认实际结果。".into());
         }
         if !self.commands.insert(command) {
             return Err("本轮已提议过同一变更命令，请使用已有结果分析".into());
@@ -648,7 +652,7 @@ impl ExecRun {
         if self.skill.is_some() && self.used.swap(true, Ordering::SeqCst) {
             return Err("本轮固定脚本已确认，不能再次运行".into());
         }
-        let verification = verification_command(self.kind(), &record.arguments);
+        let verification = !tools::may_change_target(self.kind(), &record);
         if let Some(budget) = &self.diagnostic_budget {
             let mut budget = budget.lock().map_err(|_| "任务预算不可用")?;
             if budget.blocked {
@@ -766,6 +770,18 @@ impl ExecRun {
             return Err("命令参数与批准内容不一致".into());
         }
         let ExecPermit { record, directory, .. } = permit;
+        let probe = if record.name == tools::SSH_ENVIRONMENT {
+            let probe: super::environment::Probe = serde_json::from_value(serde_json::json!({
+                "topic":record.arguments["topic"],"query":record.arguments["query"]
+            }))
+            .map_err(|_| "已批准的环境查询参数无效")?;
+            if probe.command()? != args || self.kind() != TargetKind::Ssh || self.skill.is_some() {
+                return Err("已批准的环境查询和当前执行参数不匹配".into());
+            }
+            Some(probe)
+        } else {
+            None
+        };
         let launch = if let Some(skill) = &self.skill {
             let skill = skill.clone();
             let values = record.arguments["parameters"].clone();
@@ -778,7 +794,7 @@ impl ExecRun {
         };
         let command = launch.as_ref().map_or(args.command.as_str(), |launch| launch.command.as_str());
         let verification_shell;
-        let command = if self.kind() == TargetKind::Ssh && verification_command(self.kind(), &record.arguments)
+        let command = if self.kind() == TargetKind::Ssh && !tools::may_change_target(self.kind(), &record)
         {
             verification_shell = format!("PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH\n{command}");
             verification_shell.as_str()
@@ -829,9 +845,16 @@ impl ExecRun {
             }
             .boxed()
         };
-        let options = crate::ssh::exec::ExecOptions {
-            timeout: Duration::from_secs(self.skill().map_or(crate::ssh::exec::EXEC_TIMEOUT, |skill| skill.info.timeout_secs)),
-            ..Default::default()
+        let options = if probe.is_some() {
+            crate::ssh::exec::ExecOptions {
+                timeout: Duration::from_secs(super::environment::SSH_PROBE_SECONDS),
+                output_limit: super::environment::SSH_PROBE_OUTPUT_BYTES,
+            }
+        } else {
+            crate::ssh::exec::ExecOptions {
+                timeout: Duration::from_secs(self.skill().map_or(crate::ssh::exec::EXEC_TIMEOUT, |skill| skill.info.timeout_secs)),
+                ..Default::default()
+            }
         };
         let execution = match &self.access.backend {
             Backend::Ssh(open) => {
@@ -872,13 +895,19 @@ impl ExecRun {
             _ => "failed",
         }
         .into();
-        if execution.outcome == "unknown" {
+        if execution.outcome == "unknown" && tools::may_change_target(self.kind(), &record) {
             if let Some(budget) = &self.diagnostic_budget {
                 budget.lock().map_err(|_| "任务预算不可用")?.blocked = true;
             }
         }
         record.elapsed_ms = now().saturating_sub(record.started_at);
         record.execution = Some(execution.clone());
+        if let Some(probe) = probe {
+            let result = probe.result(self.target(), &execution).to_string();
+            record.result = Some(result.clone());
+            tools::publish(record, &calls, &events, true).await?;
+            return Ok(result);
+        }
         record.result = Some(
             if self.kind() == TargetKind::Cmd {
                 match execution.outcome.as_str() {
