@@ -3,6 +3,10 @@ const MOUSE_BUTTON_NAMES = Object.freeze({
   4: 'Mouse5'
 });
 
+export function normalizeBindingCombo(combo) {
+  return String(combo || '').trim().replace(/\s+/g, '').toLowerCase();
+}
+
 export function normalizeMouseBindingEvent(event) {
   const buttonName = MOUSE_BUTTON_NAMES[event?.button];
   if (!buttonName) return '';

@@ -428,6 +428,16 @@ onBeforeUnmount(() => {
 
     <div class="settings-section idea-panel">
       <div class="settings-section-title-wrap">
+        <div class="settings-section-title">主界面</div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-label">显示欢迎区</div>
+        <Switch v-model="mainUiSettings.showWelcome" aria-label="显示欢迎区" />
+      </div>
+    </div>
+
+    <div class="settings-section idea-panel">
+      <div class="settings-section-title-wrap">
         <div class="settings-section-title">最近会话</div>
       </div>
       <div class="setting-row">

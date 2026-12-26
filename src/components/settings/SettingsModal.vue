@@ -25,7 +25,7 @@ import {
   resolveDesktopPetAssetUrl
 } from '@/utils/desktopPet';
 import { invokeCommand } from '@/utils/ipc';
-import { normalizeMouseBindingEvent } from '@/utils/keybindings';
+import { normalizeBindingCombo, normalizeMouseBindingEvent } from '@/utils/keybindings';
 import { loadMainUiSettings, normalizeMainUiSettings, saveMainUiSettings } from '@/utils/mainUi';
 import { getPreferenceDefaults, loadPreference, savePreference } from '@/utils/preferences';
 import { loadTerminalThemeSettings, saveTerminalThemeSettings } from '@/utils/terminalTheme';
@@ -129,6 +129,7 @@ const keybindingItems = [
   { key: 'commandKnowledge', label: '命令知识库', placeholder: 'Alt+3' },
   { key: 'transferList', label: '传输列表', placeholder: 'Alt+4' },
   { key: 'aiPanel', label: '智能助手', placeholder: 'Alt+5' },
+  { key: 'hideOtherPanels', label: '收起其他面板', placeholder: defaultKeybindings.hideOtherPanels },
   { key: 'sftpParentDirectory', label: 'SFTP 返回上一级', placeholder: 'Mouse4' },
   { key: 'overview', label: '总览模式', placeholder: 'Ctrl+`' },
   { key: 'copySession', label: '复制当前会话', placeholder: 'Ctrl+P' },
@@ -140,11 +141,6 @@ const keybindings = ref({ ...defaultKeybindings });
 const bindingActionKey = ref('');
 
 const keybindingLabelMap = new Map(keybindingItems.map((item) => [item.key, item.label]));
-
-const normalizeBindingCombo = (combo) => String(combo || '')
-  .trim()
-  .replace(/\s+/g, '')
-  .toLowerCase();
 
 const keybindingConflictEntries = computed(() => {
   const comboBuckets = new Map();

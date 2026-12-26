@@ -15,6 +15,7 @@ function normalizeMainUiSettings(settings = {}) {
     ...defaultMainUiSettings,
     ...(settings || {})
   };
+  next.showWelcome = next.showWelcome !== false;
   next.desktopPet = normalizeDesktopPetSettings(next.desktopPet || defaultMainUiSettings.desktopPet);
   next.background = normalizeBackgroundSettings(next.background || defaultMainUiSettings.background);
   const recentSessions = {

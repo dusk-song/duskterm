@@ -1,5 +1,6 @@
 import { defaultDesktopPetSettings } from './desktopPet';
 import { defaultBackgroundSettings } from './background';
+import { normalizeBindingCombo } from './keybindings';
 
 const PREFERENCE_DEFINITIONS = {
   appTheme: {
@@ -22,6 +23,7 @@ const PREFERENCE_DEFINITIONS = {
       commandKnowledge: 'Alt+3',
       transferList: 'Alt+4',
       aiPanel: 'Alt+5',
+      hideOtherPanels: 'Alt+6',
       sftpParentDirectory: 'Mouse4',
       overview: 'Ctrl+`',
       copySession: 'Ctrl+P',
@@ -52,6 +54,7 @@ const PREFERENCE_DEFINITIONS = {
   mainUi: {
     storageKey: 'main-ui-settings-v1',
     defaults: {
+      showWelcome: true,
       background: defaultBackgroundSettings,
       desktopPet: defaultDesktopPetSettings,
       recentSessions: {
@@ -80,11 +83,20 @@ function loadPreference(name) {
     const raw = localStorage.getItem(meta.storageKey);
     if (!raw) return { ...meta.defaults };
     const parsed = JSON.parse(raw);
-    if (name === 'keybindings' && parsed) delete parsed.toggleLineNumbers;
-    if (name === 'terminalTheme' && parsed) delete parsed.showLineNumbers;
-    if (name === 'keybindings' && parsed?.commandKnowledge === 'Ctrl+Shift+3') {
-      parsed.commandKnowledge = meta.defaults.commandKnowledge;
+    if (name === 'keybindings' && parsed) {
+      delete parsed.toggleLineNumbers;
+      if (parsed.commandKnowledge === 'Ctrl+Shift+3') {
+        parsed.commandKnowledge = meta.defaults.commandKnowledge;
+      }
+      // 升级前已绑定 Alt+6 的用户保留原快捷键，新动作留空待手动配置。
+      const defaultHideOtherPanelsCombo = normalizeBindingCombo(meta.defaults.hideOtherPanels);
+      if (!Object.hasOwn(parsed, 'hideOtherPanels') && Object.entries(parsed).some(([action, combo]) =>
+        Object.hasOwn(meta.defaults, action) && normalizeBindingCombo(combo) === defaultHideOtherPanelsCombo
+      )) {
+        parsed.hideOtherPanels = '';
+      }
     }
+    if (name === 'terminalTheme' && parsed) delete parsed.showLineNumbers;
     return { ...meta.defaults, ...(parsed || {}) };
   } catch (e) {
     return { ...meta.defaults };

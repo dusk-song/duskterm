@@ -54,7 +54,7 @@ import { useSshStore } from './stores/ssh';
 import { useTunnelStore } from './stores/tunnels';
 import { isRedisProfile, useRedisStore } from './stores/redis';
 import { invokeCommand, isTauriRuntime, listenEvent } from './utils/ipc';
-import { normalizeMouseBindingEvent } from './utils/keybindings';
+import { normalizeBindingCombo, normalizeMouseBindingEvent } from './utils/keybindings';
 import { loadMainUiSettings, normalizeMainUiSettings, saveMainUiSettings } from './utils/mainUi';
 import { getPreferenceDefaults, loadPreference } from './utils/preferences';
 import { getDailyWelcomeMessage } from './utils/dailyWelcome';
@@ -1084,8 +1084,6 @@ const handleConnect = async () => {
 };
 
 // --- Keybindings ---
-const normalizeCombo = (combo) => String(combo || '').trim().replace(/\s+/g, '').toLowerCase();
-
 const keybindingDefault = getPreferenceDefaults('keybindings');
 const keybindings = ref({ ...keybindingDefault });
 
@@ -1127,6 +1125,12 @@ const keybindingActions = {
   commandKnowledge: () => { toggleCommandKnowledgePanel(); },
   transferList: () => { toggleTransferPanelVisibility(); },
   aiPanel: () => { toggleAiPanel(); },
+  hideOtherPanels: () => {
+    showSessionPanel.value = false;
+    // 清空右侧工具的可见状态会触发已有监听，结束 AI 最大化。
+    activeToolPanel.value = null;
+    closeTransferPanel();
+  },
   sftpParentDirectory: () => {
     if (!showActiveSftpPanel.value) return false;
     window.dispatchEvent(new CustomEvent('app:sftp-go-up'));
@@ -1144,7 +1148,7 @@ const comboActionMap = computed(() => {
   const map = new Map();
   for (const [actionKey, combo] of Object.entries(keybindings.value)) {
     if (!combo || !String(combo).trim()) continue;
-    const normalized = normalizeCombo(combo);
+    const normalized = normalizeBindingCombo(combo);
     if (normalized && keybindingActions[actionKey]) {
       map.set(normalized, actionKey);
     }
@@ -1446,7 +1450,7 @@ useWindowInteraction({ onResize: measureWorkspace });
           <div class="main-panel-body">
             <div v-if="visibleSessions.length === 0" class="empty-state">
               <div class="empty-left">
-                <div class="welcome-actions">
+                <div v-if="mainUiSettings.showWelcome" class="welcome-actions">
                   <h1>DuskTerm</h1>
                   <p>{{ dailyWelcomeMessage }}</p>
                   <div>
