@@ -51,6 +51,12 @@ const PREFERENCE_DEFINITIONS = {
       autoCheck: true
     }
   },
+  sessionList: {
+    storageKey: 'session-list-settings-v1',
+    defaults: {
+      expandedGroupKeys: []
+    }
+  },
   mainUi: {
     storageKey: 'main-ui-settings-v1',
     defaults: {

@@ -28,6 +28,7 @@ import { useVirtualList } from '@/composables/useVirtualList';
 import { useSshStore } from '@/stores/ssh';
 import { isRedisProfile, useRedisStore } from '@/stores/redis';
 import { invokeCommand } from '@/utils/ipc';
+import { loadPreference, savePreference } from '@/utils/preferences';
 import { sortSessionsByHost } from '@/utils/sessionSort';
 import IconButton from '@/components/common/IconButton.vue';
 import { TooltipHint } from '@/components/ui/tooltip';
@@ -48,7 +49,10 @@ const connectSavedSession = (id) => {
   if (isRedisProfile(profile)) redisStore.open(profile);
   else void sshStore.connectStoredSession(id);
 };
-const expandedKeys = ref([]);
+const savedExpandedKeys = loadPreference('sessionList').expandedGroupKeys;
+const expandedKeys = ref(Array.isArray(savedExpandedKeys)
+  ? [...new Set(savedExpandedKeys.filter((key) => typeof key === 'string' && key.startsWith('group-')))]
+  : []);
 const searchKeyword = ref('');
 const panelContentRef = ref(null);
 const localShellProfiles = ref([]);
@@ -604,6 +608,14 @@ const toggleGroup = (key) => {
   const idx = keys.indexOf(key);
   if (idx > -1) keys.splice(idx, 1);
   else keys.push(key);
+
+  // 搜索中的展开和折叠只用于本次搜索，保存普通浏览的手动操作。
+  if (normalizedKeyword.value) return;
+  try {
+    savePreference('sessionList', { expandedGroupKeys: expandedKeys.value });
+  } catch (error) {
+    console.error('Failed to persist session group expansion:', error);
+  }
 };
 
 const onTreeRowClick = (item) => {
