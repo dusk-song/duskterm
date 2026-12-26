@@ -291,6 +291,7 @@ impl SessionSupervisor {
         sftp_state: SftpAppState,
         session_id: String,
         config: SshConfig,
+        wait_for_serial_ready: bool,
     ) -> Result<String, String> {
         let actor = self.get_or_spawn_actor(&session_id);
         let (respond_to, rx) = oneshot::channel();
@@ -304,8 +305,21 @@ impl SessionSupervisor {
             })
             .map_err(|_| "Failed to send connect message to session actor".to_string())?;
 
-        rx.await
-            .map_err(|_| "Session actor dropped connect response".to_string())?
+        let id = rx
+            .await
+            .map_err(|_| "Session actor dropped connect response".to_string())??;
+        if wait_for_serial_ready {
+            let handle = actor
+                .terminal_handles
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "串口会话已关闭".to_string())?;
+            // 等待初始化时保持会话 actor 可用，以便及时处理用户的关闭请求。
+            handle.wait_serial_ready().await?;
+        }
+        Ok(id)
     }
 
     pub async fn confirm_hostkey(&self, session_id: String, accept: bool) -> Result<(), String> {

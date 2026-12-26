@@ -182,12 +182,14 @@ const serialReceiveVisible = ref(true);
 const serialRawReceiveChunks = ref([]);
 const serialIoLogChunks = ref([]);
 const serialPanelVisible = ref(true);
+const serialPanelRef = ref(null);
 const serialDisplayMode = ref('ascii');
 const serialSendMode = ref('text');
 const serialSendText = ref('');
 const serialSendLineEnding = ref('none');
 const serialPeriodicInterval = ref(1000);
 const serialPeriodicSending = ref(false);
+const serialPeriodicStarting = ref(false);
 const serialDtrEnabled = ref(false);
 const serialRtsEnabled = ref(false);
 const serialBreakEnabled = ref(false);
@@ -214,6 +216,7 @@ let serialReceivePendingCr = false;
 let serialReceivePendingCrTimer = null;
 let serialPeriodicTimer = null;
 let serialPeriodicWritePending = false;
+let serialPeriodicGeneration = 0;
 let serialAutoReconnectTimer = null;
 let serialAutoReconnectAttempt = 0;
 const serialTextEncoder = new TextEncoder();
@@ -221,6 +224,8 @@ const serialTextEncoder = new TextEncoder();
 const currentSession = computed(() => sshStore.sessions.find(s => s.id === props.sessionId) || null);
 const sessionName = computed(() => currentSession.value?.name || 'Unknown');
 const isSerialSession = computed(() => String(currentSession.value?.config?.protocol || '').toLowerCase() === 'serial');
+const serialReady = computed(() => currentSession.value?.status === 'connected');
+const serialCommandsDisabled = computed(() => !serialReady.value || serialStatus.value.sendingFile);
 const isLocalSession = computed(() => String(currentSession.value?.config?.protocol || '').toLowerCase() === 'local');
 const canShareContext = computed(() => !!currentSession.value && supportsTerminalTextContext(currentSession.value.config?.protocol));
 function terminalContextSource() {
@@ -415,6 +420,7 @@ const formatSerialByteCount = (value) => {
 
 const sendSerialPanelData = async () => {
   if (!isSerialSession.value) return;
+  if (!serialReady.value) throw new Error('串口就绪后才能发送数据');
   if (!serialSendText.value) throw new Error('请输入要发送的数据');
   if (serialStatus.value.sendingFile) throw new Error('串口文件发送期间不能插入其他数据');
   if (serialSendMode.value === 'hex') {
@@ -438,15 +444,23 @@ const handleSerialSendClick = async () => {
   }
 };
 
+const handleSerialSendShortcut = (event) => {
+  if (event.isComposing) return;
+  event.preventDefault();
+  if (!event.repeat && !serialCommandsDisabled.value) void handleSerialSendClick();
+};
+
 watch(serialDisplayMode, () => {
   serialHexColumn = 0;
   clearSerialPendingCr();
 });
 
 const stopSerialPeriodicSend = () => {
+  serialPeriodicGeneration += 1;
   if (serialPeriodicTimer) clearInterval(serialPeriodicTimer);
   serialPeriodicTimer = null;
   serialPeriodicSending.value = false;
+  serialPeriodicStarting.value = false;
 };
 
 const toggleSerialPeriodicSend = async () => {
@@ -454,23 +468,31 @@ const toggleSerialPeriodicSend = async () => {
     stopSerialPeriodicSend();
     return;
   }
+  if (serialPeriodicStarting.value || serialCommandsDisabled.value) return;
   const interval = Math.max(20, Number(serialPeriodicInterval.value) || 1000);
   serialPeriodicInterval.value = interval;
+  const generation = serialPeriodicGeneration;
+  serialPeriodicStarting.value = true;
   try {
     await sendSerialPanelData();
+    // 关闭或重连可能发生在首次发送完成之前，旧结果不能重新启动定时发送。
+    if (generation !== serialPeriodicGeneration || terminalDisposed || !serialReady.value) return;
     serialPeriodicSending.value = true;
     serialPeriodicTimer = setInterval(() => {
       if (serialPeriodicWritePending) return;
       serialPeriodicWritePending = true;
       sendSerialPanelData()
         .catch((error) => {
+          if (generation !== serialPeriodicGeneration) return;
           stopSerialPeriodicSend();
           toast.error(`周期发送已停止：${error}`);
         })
         .finally(() => { serialPeriodicWritePending = false; });
     }, interval);
   } catch (error) {
-    toast.error(`发送失败：${error}`);
+    if (generation === serialPeriodicGeneration) toast.error(`发送失败：${error}`);
+  } finally {
+    if (generation === serialPeriodicGeneration) serialPeriodicStarting.value = false;
   }
 };
 
@@ -628,12 +650,15 @@ const formatCloseReason = (reason) => {
 
 async function reconnectAfterDisconnect() {
   if (reconnectingAfterDisconnect.value) return;
+  if (isSerialSession.value) clearSerialAutoReconnect();
   reconnectingAfterDisconnect.value = true;
   try {
     term?.write('\r\n\x1b[36m正在重连，请稍候...\x1b[0m\r\n');
     markSearchBufferChanged();
     const ok = await sshStore.reconnectSession(props.sessionId);
+    if (terminalDisposed || (isSerialSession.value && !currentSession.value)) return;
     if (ok) {
+      if (isSerialSession.value && currentSession.value?.status === 'disconnected') return;
       term?.write('\r\n\x1b[32m已重新连接。\x1b[0m\r\n');
       markSearchBufferChanged();
       resetCurrentInputState();
@@ -645,6 +670,7 @@ async function reconnectAfterDisconnect() {
     }
   } finally {
     reconnectingAfterDisconnect.value = false;
+    if (isSerialSession.value) scheduleSerialAutoReconnect();
   }
 }
 
@@ -654,15 +680,16 @@ const clearSerialAutoReconnect = () => {
 };
 
 const scheduleSerialAutoReconnect = () => {
-  if (!isSerialSession.value || currentSession.value?.config?.serial_auto_reconnect === false) return;
+  if (terminalDisposed || !isSerialSession.value || currentSession.value?.status !== 'disconnected'
+    || currentSession.value.config?.serial_auto_reconnect === false) return;
   if (serialAutoReconnectTimer || reconnectingAfterDisconnect.value) return;
-  const delay = Math.min(10000, 1000 * (2 ** Math.min(serialAutoReconnectAttempt, 3)));
+  const delay = 1000 * (2 ** Math.min(serialAutoReconnectAttempt, 3));
   serialAutoReconnectTimer = setTimeout(async () => {
     serialAutoReconnectTimer = null;
     const session = sshStore.sessions.find((item) => item.id === props.sessionId);
-    if (!session?.config || session.status === 'connected') return;
+    if (terminalDisposed || session?.status !== 'disconnected' || session.config?.serial_auto_reconnect === false) return;
     serialAutoReconnectAttempt += 1;
-    const ok = await sshStore.reconnectSession(props.sessionId);
+    const ok = await sshStore.reconnectSession(props.sessionId, { silent: true });
     if (!ok) scheduleSerialAutoReconnect();
   }, delay);
 };
@@ -872,9 +899,14 @@ const focusTerminalSurface = () => {
   if (!term || !props.focused) return;
   searchFocusToken++;
   requestAnimationFrame(() => {
-    if (props.focused) term?.focus();
+    if (props.focused) focusTerminalUnlessSerialPanelActive();
   });
 };
+
+function focusTerminalUnlessSerialPanelActive() {
+  // 会话激活或重连可能延迟触发终端聚焦，此时保留操作区控件的焦点。
+  if (!terminalDisposed && !serialPanelRef.value?.contains(document.activeElement)) term?.focus();
+}
 
 let termTitleDisposable = null;
 let termDataDisposable = null;
@@ -2735,6 +2767,7 @@ onMounted(async () => {
         const isConnected = session?.status === 'connected';
 
         if (!isConnected) {
+          if (isSerialSession.value && session?.status === 'connecting') return;
           if (session?.status === 'connecting' && session?.isSplitChild) {
             sendData(data);
             return;
@@ -3000,7 +3033,6 @@ onMounted(async () => {
     unlistenConnected = await listenTerminalEvent(`ssh-connected-${props.sessionId}`, () => {
       clearSerialAutoReconnect();
       serialAutoReconnectAttempt = 0;
-      if (isSerialSession.value) serialStatus.value = createSerialStatus();
       sshStore.setSessionStatus(props.sessionId, 'connected');
       lastSentCols = 0;
       lastSentRows = 0;
@@ -3012,12 +3044,21 @@ onMounted(async () => {
     unlistenClosed = await listenTerminalEvent(`ssh-closed-${props.sessionId}`, async (reason) => {
       flushSerialPendingCr();
       stopSerialPeriodicSend();
-      serialStatus.value = { ...serialStatus.value, rxRate: 0, txRate: 0, capturing: false, sendingFile: false };
+      const applicationClosed = reason === 'closed by application';
+      if (isSerialSession.value) {
+        serialStatus.value = createSerialStatus();
+        serialDtrEnabled.value = false;
+        serialRtsEnabled.value = false;
+        serialBreakEnabled.value = false;
+        // 主动重连会先关掉旧句柄，其关闭事件不能覆盖新一轮的连接状态。
+        if (applicationClosed && currentSession.value?.status === 'connecting') return;
+      }
       sshStore.setSessionStatus(props.sessionId, 'disconnected');
       reconnectPromptShown.value = false;
+      if (isSerialSession.value && !applicationClosed) scheduleSerialAutoReconnect();
       await detachBinaryOutput?.flush();
       await outputWriter?.idle();
-      if (terminalDisposed || !term) return;
+      if (terminalDisposed || !term || (isSerialSession.value && currentSession.value?.status !== 'disconnected')) return;
       resetCurrentInputState();
       closeQuickHint();
       lastSubmittedLine?.marker.dispose();
@@ -3028,8 +3069,6 @@ onMounted(async () => {
       term.write(`\r\n\x1b[31m${formatCloseReason(reason)}\x1b[0m\r\n`);
       term.write(`\x1b[33m按 Enter 键尝试${isLocalSession.value ? '重新启动' : '重连'}。\x1b[0m\r\n`);
       markSearchBufferChanged();
-
-      scheduleSerialAutoReconnect();
     });
 
     // Listen for errors
@@ -3086,9 +3125,9 @@ onMounted(async () => {
       if (e?.detail?.sessionId === props.sessionId) {
         nextTick(() => {
           requestAnimationFrame(() => {
-            term?.focus();
+            focusTerminalUnlessSerialPanelActive();
             // Double-tap: some browsers need a second focus after paint
-            requestAnimationFrame(() => term?.focus());
+            requestAnimationFrame(focusTerminalUnlessSerialPanelActive);
           });
         });
       }
@@ -3338,61 +3377,88 @@ onUnmounted(() => {
       </ContextMenu>
     </div>
 
-    <div v-if="isSerialSession" class="serial-console-panel">
+    <div v-if="isSerialSession" ref="serialPanelRef" class="serial-console-panel" @mousedown.stop>
       <div class="serial-status-row">
-        <span>RX {{ formatSerialByteCount(serialStatus.rxBytes) }} · {{ formatSerialByteCount(serialStatus.rxRate) }}/s</span>
-        <span>TX {{ formatSerialByteCount(serialStatus.txBytes) }} · {{ formatSerialByteCount(serialStatus.txRate) }}/s</span>
-        <span :class="{ active: serialStatus.cts }">CTS</span>
-        <span :class="{ active: serialStatus.dsr }">DSR</span>
-        <span :class="{ active: serialStatus.ri }">RI</span>
-        <span :class="{ active: serialStatus.dcd }">DCD</span>
-        <span>{{ serialLocalEchoEnabled ? '本地回显' : '设备回显' }}</span>
-        <div class="serial-status-spacer"></div>
-        <label>显示</label>
-        <select v-model="serialDisplayMode" class="serial-compact-select">
-          <option value="ascii">ASCII</option>
-          <option value="hex">HEX</option>
-        </select>
-        <Button type="button" variant="ghost" size="sm" @click="serialPanelVisible = !serialPanelVisible">
-          {{ serialPanelVisible ? '收起发送区' : '展开发送区' }}
-        </Button>
+        <div class="serial-status-indicators">
+          <span>RX {{ formatSerialByteCount(serialStatus.rxBytes) }} · {{ formatSerialByteCount(serialStatus.rxRate) }}/s</span>
+          <span>TX {{ formatSerialByteCount(serialStatus.txBytes) }} · {{ formatSerialByteCount(serialStatus.txRate) }}/s</span>
+          <span class="serial-modem-status">
+            <span :class="{ active: serialStatus.cts }">CTS</span>
+            <span :class="{ active: serialStatus.dsr }">DSR</span>
+            <span :class="{ active: serialStatus.ri }">RI</span>
+            <span :class="{ active: serialStatus.dcd }">DCD</span>
+          </span>
+          <span v-if="serialReady">{{ serialLocalEchoEnabled ? '本地回显' : '设备回显' }}</span>
+          <span v-else role="status">{{ currentSession?.status === 'connecting' ? '串口连接中' : '串口已断开' }}</span>
+        </div>
+        <div class="serial-controls">
+          <label class="serial-controls">
+            <span>接收显示</span>
+            <select v-model="serialDisplayMode" class="serial-compact-select">
+              <option value="ascii">文本</option>
+              <option value="hex">HEX</option>
+            </select>
+          </label>
+          <Button type="button" variant="ghost" size="sm" :aria-expanded="serialPanelVisible"
+            @click="serialPanelVisible = !serialPanelVisible">
+            {{ serialPanelVisible ? '收起发送区' : '展开发送区' }}
+          </Button>
+        </div>
       </div>
       <div v-show="serialPanelVisible" class="serial-send-area">
-        <textarea v-model="serialSendText" class="serial-send-input" rows="2" :disabled="serialStatus.sendingFile"
-          :placeholder="serialSendMode === 'hex' ? '01 03 00 00 00 02' : '输入要发送的文本，Ctrl+Enter 发送'"
-          @keydown.ctrl.enter.prevent="handleSerialSendClick"></textarea>
-        <div class="serial-send-controls">
-          <select v-model="serialSendMode" class="serial-compact-select">
-            <option value="text">文本</option>
-            <option value="hex">HEX</option>
-          </select>
-          <select v-model="serialSendLineEnding" class="serial-compact-select" :disabled="serialSendMode === 'hex'">
-            <option value="none">无行尾</option>
-            <option value="cr">CR</option>
-            <option value="lf">LF</option>
-            <option value="crlf">CRLF</option>
-          </select>
-          <Button type="button" size="sm" :disabled="serialStatus.sendingFile" @click="handleSerialSendClick">发送</Button>
-          <Button type="button" variant="outline" size="sm" :disabled="serialStatus.sendingFile" @click="sendSerialFile">
-            {{ serialStatus.sendingFile ? '文件发送中' : '发送文件' }}
-          </Button>
-          <TooltipHint text="周期发送间隔（毫秒）">
-            <Input v-model="serialPeriodicInterval" class="serial-interval-input" aria-label="周期发送间隔" />
-          </TooltipHint>
-          <span class="serial-unit">ms</span>
-          <Button type="button" :variant="serialPeriodicSending ? 'destructive' : 'outline'" size="sm"
-            :disabled="serialStatus.sendingFile"
-            @click="toggleSerialPeriodicSend">{{ serialPeriodicSending ? '停止周期' : '周期发送' }}</Button>
-          <Button type="button" :variant="serialDtrEnabled ? 'default' : 'outline'" size="sm"
-            @click="setSerialControlLine('dtr')">DTR</Button>
-          <Button type="button" :variant="serialRtsEnabled ? 'default' : 'outline'" size="sm"
-            @click="setSerialControlLine('rts')">RTS</Button>
-          <Button type="button" :variant="serialBreakEnabled ? 'destructive' : 'outline'" size="sm"
-            @click="setSerialControlLine('break')">BREAK</Button>
-          <Button type="button" variant="outline" size="sm" @click="clearSerialBuffer('input')">清 RX</Button>
-          <Button type="button" variant="outline" size="sm" @click="clearSerialBuffer('output')">清 TX</Button>
-          <Button type="button" :variant="serialStatus.capturing ? 'destructive' : 'outline'" size="sm"
-            @click="toggleSerialCapture">{{ serialStatus.capturing ? '停止抓取' : '直接抓取' }}</Button>
+        <div class="serial-compose" role="group" aria-label="发送">
+          <textarea v-model="serialSendText" class="serial-send-input" rows="2" aria-label="串口发送内容"
+            :placeholder="serialSendMode === 'hex' ? '01 03 00 00 00 02' : '输入要发送的文本，Ctrl+Enter 发送'"
+            @keydown.ctrl.enter="handleSerialSendShortcut"></textarea>
+          <div class="serial-controls serial-primary-controls">
+            <select v-model="serialSendMode" class="serial-compact-select" aria-label="发送格式">
+              <option value="text">文本</option>
+              <option value="hex">HEX</option>
+            </select>
+            <select v-model="serialSendLineEnding" class="serial-compact-select" aria-label="发送行尾"
+              :disabled="serialSendMode === 'hex'">
+              <option value="none">无行尾</option>
+              <option value="cr">CR</option>
+              <option value="lf">LF</option>
+              <option value="crlf">CRLF</option>
+            </select>
+            <Button type="button" size="sm" :disabled="serialCommandsDisabled" @click="handleSerialSendClick">发送</Button>
+            <Button type="button" variant="outline" size="sm" :disabled="serialCommandsDisabled" @click="sendSerialFile">
+              {{ serialStatus.sendingFile ? '文件发送中' : '发送文件' }}
+            </Button>
+          </div>
+        </div>
+        <div class="serial-tools">
+          <div class="serial-tool-group" role="group" aria-label="周期发送">
+            <label class="serial-controls">
+              <Input v-model="serialPeriodicInterval" class="serial-interval-input" inputmode="numeric"
+                aria-label="周期发送间隔（毫秒）" />
+              <span class="serial-unit">ms</span>
+            </label>
+            <Button type="button" :variant="serialPeriodicSending ? 'destructive' : 'outline'" size="sm"
+              :disabled="serialCommandsDisabled || serialPeriodicStarting"
+              @click="toggleSerialPeriodicSend">{{ serialPeriodicSending ? '停止周期' : '周期发送' }}</Button>
+          </div>
+          <div class="serial-tool-group" role="group" aria-label="控制线">
+            <span class="serial-group-label">控制线</span>
+            <Button type="button" :variant="serialDtrEnabled ? 'default' : 'outline'" size="sm"
+              :disabled="serialCommandsDisabled" :aria-pressed="serialDtrEnabled" @click="setSerialControlLine('dtr')">DTR</Button>
+            <Button type="button" :variant="serialRtsEnabled ? 'default' : 'outline'" size="sm"
+              :disabled="serialCommandsDisabled" :aria-pressed="serialRtsEnabled" @click="setSerialControlLine('rts')">RTS</Button>
+            <Button type="button" :variant="serialBreakEnabled ? 'destructive' : 'outline'" size="sm"
+              :disabled="serialCommandsDisabled" :aria-pressed="serialBreakEnabled" @click="setSerialControlLine('break')">BREAK</Button>
+          </div>
+          <div class="serial-tool-group" role="group" aria-label="缓冲与抓取">
+            <span class="serial-group-label">缓冲与抓取</span>
+            <Button type="button" variant="outline" size="sm" :disabled="serialCommandsDisabled"
+              @click="clearSerialBuffer('input')">清 RX</Button>
+            <Button type="button" variant="outline" size="sm" :disabled="serialCommandsDisabled"
+              @click="clearSerialBuffer('output')">清 TX</Button>
+            <Button type="button" :variant="serialStatus.capturing ? 'destructive' : 'outline'" size="sm"
+              :disabled="serialCommandsDisabled" @click="toggleSerialCapture">
+              {{ serialStatus.capturing ? '停止抓取' : '直接抓取' }}
+            </Button>
+          </div>
         </div>
       </div>
     </div>
@@ -3901,45 +3967,67 @@ onUnmounted(() => {
 }
 
 .serial-console-panel {
+  display: flex;
+  flex-direction: column;
   flex: 0 0 auto;
+  max-height: 57%;
   border-top: 1px solid var(--app-border-shadow);
   background: color-mix(in srgb, var(--app-bg-dialog) 94%, var(--app-bg));
   color: var(--app-text);
   font-size: 12px;
 }
 
-.serial-status-row,
-.serial-send-controls {
+.serial-status-row {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 5px 8px;
+}
+
+.serial-status-indicators,
+.serial-modem-status,
+.serial-controls,
+.serial-tool-group {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 8px;
-  min-width: 0;
 }
 
-.serial-status-row > span {
-  white-space: nowrap;
+.serial-status-indicators {
+  flex-wrap: wrap;
   color: var(--app-text-muted);
 }
 
-.serial-status-row > span.active {
+.serial-status-indicators > span {
+  white-space: nowrap;
+}
+
+.serial-modem-status .active {
   color: var(--color-success, #4caf50);
   font-weight: 600;
 }
 
-.serial-status-spacer {
-  flex: 1;
-}
-
 .serial-send-area {
-  display: grid;
-  grid-template-columns: minmax(220px, 1fr) auto;
-  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0 8px 7px;
 }
 
+.serial-compose {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: start;
+}
+
 .serial-send-input {
-  min-height: 54px;
+  min-width: 0;
+  min-height: 44px;
+  max-height: 7rem;
   resize: vertical;
   padding: 6px 8px;
   border: 1px solid var(--app-border-shadow);
@@ -3950,11 +4038,32 @@ onUnmounted(() => {
   font: 12px/1.35 var(--font-mono);
 }
 
-.serial-send-controls {
-  max-width: 560px;
-  padding: 0;
-  align-content: flex-start;
+.serial-primary-controls {
   flex-wrap: wrap;
+}
+
+.serial-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.serial-tool-group {
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 3px 5px;
+  border: 1px solid var(--app-border-shadow);
+  border-radius: 6px;
+}
+
+.serial-group-label,
+.serial-unit {
+  color: var(--app-text-muted);
+}
+
+.serial-group-label {
+  padding-inline: 3px;
 }
 
 .serial-compact-select {
@@ -3967,22 +4076,29 @@ onUnmounted(() => {
   font-size: 12px;
 }
 
+.serial-send-input:focus-visible,
+.serial-compact-select:focus-visible {
+  outline: none;
+  border-color: var(--app-focus-border);
+  box-shadow: var(--app-focus-shadow);
+}
+
+.serial-compact-select:disabled {
+  opacity: 0.55;
+}
+
 .serial-interval-input {
-  width: 72px;
+  width: 66px;
   height: 30px;
   font-size: 12px;
 }
 
-.serial-unit {
-  margin-left: -4px;
-  color: var(--app-text-muted);
-}
-
-@container (max-width: 900px) {
-  .serial-send-area {
-    grid-template-columns: 1fr;
+@container (max-width: 600px) {
+  .serial-compose {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
   }
-  .serial-status-row > span:nth-child(n+3):nth-child(-n+6) {
+  .serial-modem-status {
     display: none;
   }
 }
@@ -3991,12 +4107,6 @@ onUnmounted(() => {
   .search-bar {
     top: 8px;
     padding: 4px;
-  }
-  .serial-status-row {
-    flex-wrap: wrap;
-  }
-  .serial-send-input {
-    min-width: 0;
   }
 }
 

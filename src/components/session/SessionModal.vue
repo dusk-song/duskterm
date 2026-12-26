@@ -83,7 +83,6 @@ const serialPathMode = ref('auto');
 const serialPortsLoading = ref(false);
 let serialPortRequestId = 0;
 let serialPortRefreshTimer = null;
-let hydratingSession = false;
 
 const protocolOptions = [
   { key: 'ssh', label: 'SSH', desc: '标准终端连接' },
@@ -275,6 +274,18 @@ const serialPortSelectOptions = computed(() => {
   }));
 });
 
+const serialPortHint = computed(() => {
+  if (serialPortsLoading.value || serialPathMode.value === 'custom') return '';
+  if (formState.serial_device_id) {
+    const matches = serialPortOptions.value.filter((item) => item.stableId === formState.serial_device_id);
+    if (matches.length > 1) return '多个端口的设备标识相同，请用自定义路径指定端口。';
+    if (!matches.length) return '未检测到已绑定的设备，请插回设备或重新选择。';
+  } else if (serialPortOptions.value.length > 1) {
+    return '检测到多个端口，请选择要连接的设备。';
+  }
+  return '';
+});
+
 // --- Lifecycle ---
 watch([() => props.visible, () => props.sessionData], ([val]) => {
   clearValidationError();
@@ -286,7 +297,6 @@ watch([() => props.visible, () => props.sessionData], ([val]) => {
   }
   if (val) {
     activeConfigTab.value = 'basic';
-    hydratingSession = true;
     if (props.sessionData) {
       // Edit Mode — copy all fields EXCEPT passwords (security: never pre-fill)
       const defaultState = getNewSessionState();
@@ -302,9 +312,7 @@ watch([() => props.visible, () => props.sessionData], ([val]) => {
       Object.assign(formState, defaultState, data);
       normalizeSerialFormFields();
       activeProtocol.value = formState.protocol || 'ssh';
-      serialPathMode.value = serialPortOptions.value.some((item) => item.value === formState.serial_path)
-        ? 'detected'
-        : 'custom';
+      serialPathMode.value = formState.serial_device_id ? 'detected' : 'custom';
     } else {
       // Create Mode
       Object.assign(formState, getNewSessionState());
@@ -313,7 +321,6 @@ watch([() => props.visible, () => props.sessionData], ([val]) => {
       serialPathMode.value = 'auto';
     }
 
-    hydratingSession = false;
     redisFormMounted.value = activeProtocol.value === 'redis';
     if (activeProtocol.value === 'serial') {
       loadSerialPortOptions();
@@ -349,15 +356,17 @@ watch(activeProtocol, (value, previous) => {
   }
 });
 
-watch(() => formState.serial_path, (path) => {
-  if (hydratingSession) return;
+function updateSerialPathMode(mode) {
+  serialPathMode.value = mode;
+  if (mode === 'custom') formState.serial_device_id = '';
+}
+
+function updateSerialPath(path) {
+  formState.serial_path = path;
   const selected = serialPortOptions.value.find((item) => item.value === path);
-  if (selected) {
-    formState.serial_device_id = selected.stableId || '';
-  } else if (serialPathMode.value === 'custom') {
-    formState.serial_device_id = '';
-  }
-}, { flush: 'sync' });
+  // 自定义路径保留手填语义，即使它恰好也在枚举列表中。
+  formState.serial_device_id = serialPathMode.value === 'custom' ? '' : selected?.stableId || '';
+}
 
 watch([() => props.visible, activeProtocol], ([visible, protocol]) => {
   if (serialPortRefreshTimer) {
@@ -443,23 +452,12 @@ async function loadSerialPortOptions({ silent = false } = {}) {
           serialNumber: item.serialNumber || ''
         }))
       : [];
-    const stableMatch = serialPortOptions.value.find((item) => (
-      formState.serial_device_id && item.stableId === formState.serial_device_id
-    ));
-    if (stableMatch) {
-      formState.serial_path = stableMatch.value;
-      serialPathMode.value = 'detected';
-    } else if (activeProtocol.value === 'serial' && serialPathMode.value === 'auto') {
-      const firstPort = serialPortOptions.value[0];
-      formState.serial_path = firstPort?.value || '';
-      formState.serial_device_id = firstPort?.stableId || '';
-    } else if (
-      activeProtocol.value === 'serial'
-      && isEditMode.value
-      && serialPathMode.value === 'custom'
-      && serialPortOptions.value.some((item) => item.value === formState.serial_path)
-    ) {
-      serialPathMode.value = 'detected';
+    if (formState.serial_device_id) {
+      const matches = serialPortOptions.value.filter((item) => item.stableId === formState.serial_device_id);
+      // 热插拔时保留已选设备；只有唯一匹配才能更新它的端口号。
+      if (matches.length === 1) formState.serial_path = matches[0].value;
+    } else if (serialPathMode.value === 'auto' && serialPortOptions.value.length === 1) {
+      updateSerialPath(serialPortOptions.value[0].value);
     }
   } catch (error) {
     if (requestId !== serialPortRequestId) return;
@@ -544,8 +542,6 @@ const buildSessionConfig = () => {
   }
 
   if (activeProtocol.value === 'serial') {
-    const selectedPort = serialPortOptions.value.find((item) => item.value === sessionConfig.serial_path);
-    sessionConfig.serial_device_id = selectedPort?.stableId || normalizeOptional(sessionConfig.serial_device_id);
     sessionConfig.host = '';
     sessionConfig.port = 0;
     sessionConfig.username = '';
@@ -816,10 +812,10 @@ const groupOptions = computed(() => {
                   <div class="form-item mb-2" name="serial_path"><label
                       class="text-sm text-muted-foreground mb-1">串口设备</label>
                     <div class="serial-port-row">
-                      <EditableSelect v-model="formState.serial_path" v-model:mode="serialPathMode"
+                      <EditableSelect :model-value="formState.serial_path" :mode="serialPathMode"
                         :options="serialPortSelectOptions" class="w-[244px] flex-none"
                         placeholder="COM3 / /dev/ttyUSB0" automatic-label="自动检测" custom-label="自定义"
-                        aria-label="串口设备" />
+                        aria-label="串口设备" @update:model-value="updateSerialPath" @update:mode="updateSerialPathMode" />
                       <TooltipHint text="刷新串口列表">
                         <Button type="button" variant="ghost" size="sm" class="serial-refresh-button"
                           :disabled="serialPortsLoading" @click="loadSerialPortOptions">
@@ -827,6 +823,7 @@ const groupOptions = computed(() => {
                         </Button>
                       </TooltipHint>
                     </div>
+                    <p v-if="serialPortHint" class="mt-1 text-xs text-muted-foreground" role="status">{{ serialPortHint }}</p>
                   </div>
                   <div class="form-item mb-2" name="baud_rate"><label
                       class="text-sm text-muted-foreground mb-1">波特率</label>

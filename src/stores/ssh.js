@@ -9,6 +9,7 @@ import { useWorkspaceStore } from './workspace';
 export const useSshStore = defineStore('ssh', () => {
   const TERMINAL_READY_EVENT = 'terminal-ready';
   const TERMINAL_READY_TIMEOUT_MS = 1200;
+  const serialReconnects = new Map();
 
   const sessions = ref([]); // Active tabs
   const workspace = useWorkspaceStore();
@@ -390,11 +391,40 @@ export const useSshStore = defineStore('ssh', () => {
     await invokeCommand('connect_ssh', { id: sessionId, config: connectionConfig });
   };
 
-  async function reconnectSession(sessionId) {
+  function reconnectSerialSession(session, silent) {
+    const { id, config } = session;
+    const pending = serialReconnects.get(id);
+    if (pending) return pending;
+    if (session.status === 'connecting') return Promise.resolve(false);
+
+    const reconnect = (async () => {
+      setSessionStatus(id, 'connecting');
+      try {
+        await invokeCommand('disconnect_ssh', { sessionId: id }).catch(() => {});
+        // 旧句柄释放期间，用户可能已关闭该标签页。
+        if (!getSession(id)) return false;
+        await invokeCommand('connect_ssh', { id, config: { ...config }, waitForSerialReady: true });
+        return !!getSession(id);
+      } catch (error) {
+        if (getSession(id)) {
+          setSessionStatus(id, 'disconnected');
+          if (!silent) toast.error(`串口重连失败：${error}`);
+        }
+        return false;
+      }
+    })().finally(() => serialReconnects.delete(id));
+    serialReconnects.set(id, reconnect);
+    return reconnect;
+  }
+
+  async function reconnectSession(sessionId, { silent = false } = {}) {
     const session = getSession(sessionId);
     if (!session?.config) {
       toast.warning('未找到可重连的会话配置');
       return false;
+    }
+    if (String(session.config.protocol || '').trim().toLowerCase() === 'serial') {
+      return reconnectSerialSession(session, silent);
     }
 
     try {

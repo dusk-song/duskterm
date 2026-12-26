@@ -22,14 +22,15 @@ use russh::Pty;
 use russh::{client, ChannelMsg, Disconnect};
 
 use serialport::{
-    available_ports, ClearBuffer, DataBits, FlowControl, Parity, SerialPortType, StopBits,
+    available_ports, ClearBuffer, DataBits, FlowControl, Parity, SerialPortInfo, SerialPortType,
+    StopBits,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{
     channel, unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender,
 };
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use zeroize::Zeroize;
 
 pub(crate) mod auth;
@@ -83,7 +84,7 @@ const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const SERIAL_MIN_BAUD_RATE: u32 = 50;
 const SERIAL_COMMAND_QUEUE_CAPACITY: usize = 256;
 const SERIAL_STATUS_INTERVAL: Duration = Duration::from_millis(250);
-const SERIAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const SERIAL_CONTROL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub(crate) enum SerialControlRequest {
@@ -104,6 +105,8 @@ enum SerialCommand {
     Control {
         request: SerialControlRequest,
         respond_to: oneshot::Sender<Result<SerialControlResponse, String>>,
+        // For foreground commands, either the writer claims the operation or the queue timeout cancels it.
+        claimed: Option<Arc<AtomicBool>>,
     },
 }
 
@@ -128,13 +131,54 @@ pub(crate) enum SerialControlResponse {
     Status(SerialStatus),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
+enum SerialLifecycle {
+    Starting,
+    Ready,
+    Closed(String),
+}
+
 struct SerialSharedState {
-    stop: Arc<AtomicBool>,
-    rx_bytes: Arc<AtomicU64>,
-    tx_bytes: Arc<AtomicU64>,
-    capture: Arc<Mutex<Option<File>>>,
-    file_send_active: Arc<AtomicBool>,
+    lifecycle: watch::Sender<SerialLifecycle>,
+    stop: AtomicBool,
+    rx_bytes: AtomicU64,
+    tx_bytes: AtomicU64,
+    capture: Mutex<Option<File>>,
+    file_send_active: AtomicBool,
+    writer_error: Mutex<Option<String>>,
+}
+
+#[derive(Clone)]
+struct SerialRuntimeHandle {
+    commands: SyncSender<SerialCommand>,
+    shared: Arc<SerialSharedState>,
+}
+
+impl SerialRuntimeHandle {
+    fn new() -> (Self, StdReceiver<SerialCommand>) {
+        let (commands, receiver) = sync_channel(SERIAL_COMMAND_QUEUE_CAPACITY);
+        let shared = Arc::new(SerialSharedState {
+            lifecycle: watch::channel(SerialLifecycle::Starting).0,
+            stop: AtomicBool::new(false),
+            rx_bytes: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            capture: Mutex::new(None),
+            file_send_active: AtomicBool::new(false),
+            writer_error: Mutex::new(None),
+        });
+        (Self { commands, shared }, receiver)
+    }
+
+    fn ensure_writable(&self) -> Result<(), String> {
+        match &*self.shared.lifecycle.borrow() {
+            SerialLifecycle::Starting => Err("串口正在初始化，请在连接后发送".to_string()),
+            SerialLifecycle::Ready if self.shared.stop.load(Ordering::Acquire) => {
+                Err("串口正在关闭".to_string())
+            }
+            SerialLifecycle::Ready => Ok(()),
+            SerialLifecycle::Closed(reason) => Err(reason.clone()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -151,13 +195,31 @@ pub struct TerminalRuntimeHandle {
     channel_lifecycle: SharedChannelLifecycle,
     input_encoding: Option<String>,
     input_line_ending: Option<String>,
-    serial_command_tx: Option<SyncSender<SerialCommand>>,
-    serial_file_send_active: Option<Arc<AtomicBool>>,
+    serial: Option<SerialRuntimeHandle>,
 }
 
 impl TerminalRuntimeHandle {
     pub(crate) fn is_live(&self) -> bool {
-        self.channel_lifecycle.lock().is_ok_and(|state| state.can_write())
+        self.channel_lifecycle
+            .lock()
+            .is_ok_and(|state| state.can_write())
+    }
+
+    pub(crate) async fn wait_serial_ready(&self) -> Result<(), String> {
+        let serial = self
+            .serial
+            .as_ref()
+            .ok_or_else(|| "当前会话不是串口会话".to_string())?;
+        let mut lifecycle = serial.shared.lifecycle.subscribe();
+        let state = lifecycle
+            .wait_for(|state| !matches!(state, SerialLifecycle::Starting))
+            .await
+            .map_err(|_| "串口初始化任务已结束".to_string())?;
+        match &*state {
+            SerialLifecycle::Ready => Ok(()),
+            SerialLifecycle::Closed(reason) => Err(reason.clone()),
+            SerialLifecycle::Starting => unreachable!(),
+        }
     }
 }
 
@@ -191,8 +253,7 @@ pub(crate) fn create_terminal_runtime_channels() -> (
             channel_lifecycle,
             input_encoding: None,
             input_line_ending: None,
-            serial_command_tx: None,
-            serial_file_send_active: None,
+            serial: None,
         },
         rx,
         window_size_rx,
@@ -326,15 +387,30 @@ fn serial_port_path(config: &SshConfig) -> Result<String, String> {
         return Ok(configured_path);
     };
 
-    let ports = match available_ports() {
-        Ok(ports) => ports,
-        Err(_) => return Ok(configured_path),
+    let ports = available_ports()
+        .map_err(|error| format!("无法确认串口设备 {}: {}", configured_path, error))?;
+    resolve_bound_serial_port(&ports, &configured_path, stable_id)
+}
+
+fn resolve_bound_serial_port(
+    ports: &[SerialPortInfo],
+    configured_path: &str,
+    stable_id: &str,
+) -> Result<String, String> {
+    let mut matches = ports
+        .iter()
+        .filter(|port| serial_port_stable_id(&port.port_name, &port.port_type) == stable_id);
+    // 旧端口号可能已被其他设备占用，绑定会话只接受唯一的设备匹配。
+    let Some(port) = matches.next() else {
+        return Err(format!(
+            "未找到已绑定的串口设备（上次端口 {}）",
+            configured_path
+        ));
     };
-    Ok(ports
-        .into_iter()
-        .find(|port| serial_port_stable_id(&port.port_name, &port.port_type) == stable_id)
-        .map(|port| port.port_name)
-        .unwrap_or(configured_path))
+    if matches.next().is_some() {
+        return Err("多个串口具有相同的设备标识，请使用自定义路径指定端口".to_string());
+    }
+    Ok(port.port_name.clone())
 }
 
 fn serial_baud_rate(config: &SshConfig) -> Result<u32, String> {
@@ -493,14 +569,14 @@ fn serial_runtime_input_options(
 fn build_serial_port(config: &SshConfig) -> Result<Box<dyn serialport::SerialPort>, String> {
     validate_serial_config(config)?;
     let path = serial_port_path(config)?;
-    serialport::new(path, serial_baud_rate(config)?)
+    serialport::new(&path, serial_baud_rate(config)?)
         .data_bits(serial_data_bits(config)?)
         .stop_bits(serial_stop_bits(config)?)
         .parity(serial_parity(config)?)
         .flow_control(serial_flow_control(config)?)
         .timeout(SERIAL_READ_TIMEOUT)
         .open()
-        .map_err(|e| format!("串口打开失败: {}", e))
+        .map_err(|e| format!("打开串口 {} 失败: {}", path, e))
 }
 
 #[cfg(test)]
@@ -689,13 +765,10 @@ fn maybe_send_login_script<W: Write>(
     Ok(())
 }
 
-fn wait_serial_delay(
-    delay: Duration,
-    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
-) -> bool {
+fn wait_serial_delay(delay: Duration, stop: &AtomicBool) -> bool {
     let deadline = Instant::now() + delay;
     loop {
-        if close_rx.try_recv().is_ok() {
+        if stop.load(Ordering::Acquire) {
             return true;
         }
         let now = Instant::now();
@@ -706,15 +779,15 @@ fn wait_serial_delay(
     }
 }
 
-fn maybe_send_serial_login_script<W: Write>(
+fn maybe_send_serial_login_script(
     app_handle: &AppHandle,
     session_id: &str,
-    writer: &mut W,
+    writer: &mut dyn serialport::SerialPort,
     login_script: Option<&String>,
     encoding: Option<&str>,
     line_ending: &str,
     line_delay: Duration,
-    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    shared: &SerialSharedState,
 ) -> Result<bool, String> {
     if let Some(script) = login_script {
         let trimmed = script.trim_matches(|ch| ch == '\r' || ch == '\n');
@@ -723,27 +796,23 @@ fn maybe_send_serial_login_script<W: Write>(
         }
         let lines = trimmed.lines().collect::<Vec<_>>();
         for (index, line) in lines.iter().enumerate() {
-            if close_rx.try_recv().is_ok() {
+            if shared.stop.load(Ordering::Acquire) {
                 return Ok(true);
             }
             let payload = encode_text(
                 &format!("{}{}", line.trim_end_matches('\r'), line_ending),
                 encoding,
             )?;
-            writer
-                .write_all(&payload)
-                .map_err(|e| format!("发送登录脚本失败: {}", e))?;
-            let _ = app_handle.emit(&format!("serial-data-sent-{}", session_id), payload);
+            write_serial_payload(app_handle, session_id, writer, shared, payload)
+                .map_err(|error| format!("发送登录脚本失败: {}", error))?;
             if !line_delay.is_zero()
                 && index + 1 < lines.len()
-                && wait_serial_delay(line_delay, close_rx)
+                && wait_serial_delay(line_delay, &shared.stop)
             {
                 return Ok(true);
             }
         }
-        writer
-            .flush()
-            .map_err(|e| format!("发送登录脚本失败: {}", e))?;
+        // 驱动发送队列保持写入顺序；等待硬件完全排空可能因流控长期阻塞。
     }
     Ok(false)
 }
@@ -1243,17 +1312,45 @@ fn write_serial_payload(
     app_handle: &AppHandle,
     session_id: &str,
     port: &mut dyn serialport::SerialPort,
-    tx_bytes: &AtomicU64,
+    shared: &SerialSharedState,
     payload: Vec<u8>,
 ) -> Result<(), String> {
-    if payload.is_empty() {
-        return Ok(());
+    use std::io::ErrorKind;
+
+    let mut written = 0;
+    let result = loop {
+        if written == payload.len() {
+            break Ok(());
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            break Err("串口已关闭，发送已停止".to_string());
+        }
+        match port.write(&payload[written..]) {
+            Ok(0) => break Err("串口暂时无法继续写入，请检查流控".to_string()),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let message = format!("串口写入失败: {}", error);
+                // 流控超时影响本次数据；设备或驱动的其他 I/O 错误结束会话。
+                if !matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::WriteZero
+                ) {
+                    *shared.writer_error.lock().unwrap() = Some(message.clone());
+                    shared.stop.store(true, Ordering::Release);
+                }
+                break Err(message);
+            }
+        }
+    };
+    if written > 0 {
+        shared.tx_bytes.fetch_add(written as u64, Ordering::Relaxed);
+        let _ = app_handle.emit(
+            &format!("serial-data-sent-{}", session_id),
+            &payload[..written],
+        );
     }
-    port.write_all(&payload)
-        .map_err(|error| format!("串口写入失败: {}", error))?;
-    tx_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
-    let _ = app_handle.emit(&format!("serial-data-sent-{}", session_id), payload);
-    Ok(())
+    result
 }
 
 fn handle_serial_control(
@@ -1265,7 +1362,7 @@ fn handle_serial_control(
 ) -> Result<SerialControlResponse, String> {
     match request {
         SerialControlRequest::WriteRaw(payload) => {
-            write_serial_payload(app_handle, session_id, port, &shared.tx_bytes, payload)?;
+            write_serial_payload(app_handle, session_id, port, shared, payload)?;
             Ok(SerialControlResponse::Unit)
         }
         SerialControlRequest::SendFile(path) => {
@@ -1287,7 +1384,7 @@ fn handle_serial_control(
                     app_handle,
                     session_id,
                     port,
-                    &shared.tx_bytes,
+                    shared,
                     buffer[..read].to_vec(),
                 )?;
                 while port.bytes_to_write().unwrap_or(0) > 8192 {
@@ -1364,7 +1461,7 @@ fn spawn_serial_session(
     command_rx: StdReceiver<SerialCommand>,
     mut close_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     channel_lifecycle: SharedChannelLifecycle,
-    file_send_active: Arc<AtomicBool>,
+    shared: Arc<SerialSharedState>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         let outcome = (|| -> Result<(), String> {
@@ -1376,98 +1473,136 @@ fn spawn_serial_session(
             let line_ending = serial_login_line_ending(config.serial_line_ending.as_deref())?;
             let connect_delay = Duration::from_millis(config.serial_connect_delay_ms.unwrap_or(0));
             let line_delay = Duration::from_millis(config.serial_line_delay_ms.unwrap_or(0));
-            let shared = SerialSharedState {
-                stop: Arc::new(AtomicBool::new(false)),
-                rx_bytes: Arc::new(AtomicU64::new(0)),
-                tx_bytes: Arc::new(AtomicU64::new(0)),
-                capture: Arc::new(Mutex::new(None::<File>)),
-                file_send_active,
-            };
-            let writer_error = Arc::new(Mutex::new(None::<String>));
-
-            let _ = app_handle.emit(&format!("ssh-connected-{}", session_id), ());
-            if !connect_delay.is_zero() && wait_serial_delay(connect_delay, &mut close_rx) {
-                return Ok(());
-            }
-            if maybe_send_serial_login_script(
-                &app_handle,
-                &session_id,
-                &mut write_port,
-                config.login_script.as_ref(),
-                encoding.as_deref(),
-                line_ending,
-                line_delay,
-                &mut close_rx,
-            )? {
-                return Ok(());
-            }
 
             let writer_app_handle = app_handle.clone();
             let writer_session_id = session_id.clone();
             let writer_shared = shared.clone();
-            let writer_error_slot = writer_error.clone();
-            let writer = thread::spawn(move || {
-                while !writer_shared.stop.load(Ordering::Acquire) {
-                    let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(command) => command,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    match command {
-                        SerialCommand::Write(payload) => {
-                            if let Err(error) = write_serial_payload(
-                                &writer_app_handle,
-                                &writer_session_id,
-                                write_port.as_mut(),
-                                &writer_shared.tx_bytes,
-                                payload,
-                            ) {
-                                *writer_error_slot.lock().unwrap() = Some(error);
-                                writer_shared.stop.store(true, Ordering::Release);
+            let writer = thread::Builder::new()
+                .spawn(move || {
+                    // 等待设备和执行初始化脚本时，读线程仍接收设备启动输出。
+                    if wait_serial_delay(connect_delay, &writer_shared.stop) {
+                        return;
+                    }
+                    match maybe_send_serial_login_script(
+                        &writer_app_handle,
+                        &writer_session_id,
+                        write_port.as_mut(),
+                        config.login_script.as_ref(),
+                        encoding.as_deref(),
+                        line_ending,
+                        line_delay,
+                        &writer_shared,
+                    ) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => {
+                            let mut writer_error = writer_shared.writer_error.lock().unwrap();
+                            if !writer_shared.stop.load(Ordering::Acquire) || writer_error.is_some()
+                            {
+                                *writer_error = Some(error);
                             }
-                        }
-                        SerialCommand::Control {
-                            request,
-                            respond_to,
-                        } => {
-                            let background_operation =
-                                matches!(&request, SerialControlRequest::SendFile(_));
-                            let result = handle_serial_control(
-                                &writer_app_handle,
-                                &writer_session_id,
-                                write_port.as_mut(),
-                                request,
-                                &writer_shared,
-                            );
-                            if background_operation {
-                                writer_shared
-                                    .file_send_active
-                                    .store(false, Ordering::Release);
-                                if let Err(error) = &result {
-                                    let _ = writer_app_handle.emit(
-                                        &format!("serial-operation-error-{}", writer_session_id),
-                                        error.clone(),
-                                    );
-                                }
-                            }
-                            let _ = respond_to.send(result);
+                            writer_shared.stop.store(true, Ordering::Release);
+                            return;
                         }
                     }
-                }
-            });
+                    if writer_shared.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    writer_shared.lifecycle.send_replace(SerialLifecycle::Ready);
+                    let _ =
+                        writer_app_handle.emit(&format!("ssh-connected-{}", writer_session_id), ());
+
+                    while !writer_shared.stop.load(Ordering::Acquire) {
+                        let command = match command_rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(command) => command,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if writer_shared.stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match command {
+                            SerialCommand::Write(payload) => {
+                                if let Err(error) = write_serial_payload(
+                                    &writer_app_handle,
+                                    &writer_session_id,
+                                    write_port.as_mut(),
+                                    &writer_shared,
+                                    payload,
+                                ) {
+                                    if !writer_shared.stop.load(Ordering::Acquire) {
+                                        let _ = writer_app_handle.emit(
+                                            &format!(
+                                                "serial-operation-error-{}",
+                                                writer_session_id
+                                            ),
+                                            error,
+                                        );
+                                    }
+                                }
+                            }
+                            SerialCommand::Control {
+                                request,
+                                respond_to,
+                                claimed,
+                            } => {
+                                if claimed.is_some_and(|claimed| {
+                                    respond_to.is_closed() || claimed.swap(true, Ordering::AcqRel)
+                                }) {
+                                    // 发送方已取消仍在排队的请求，跳过该请求的 I/O。
+                                    continue;
+                                }
+                                let background_operation =
+                                    matches!(&request, SerialControlRequest::SendFile(_));
+                                let result = handle_serial_control(
+                                    &writer_app_handle,
+                                    &writer_session_id,
+                                    write_port.as_mut(),
+                                    request,
+                                    &writer_shared,
+                                );
+                                if background_operation {
+                                    writer_shared
+                                        .file_send_active
+                                        .store(false, Ordering::Release);
+                                    if !writer_shared.stop.load(Ordering::Acquire) {
+                                        if let Err(error) = &result {
+                                            let _ = writer_app_handle.emit(
+                                                &format!(
+                                                    "serial-operation-error-{}",
+                                                    writer_session_id
+                                                ),
+                                                error.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+                                let _ = respond_to.send(result);
+                            }
+                        }
+                    }
+                })
+                .map_err(|error| format!("无法启动串口写入线程: {}", error))?;
 
             let mut read_buf = [0u8; 4096];
             let mut last_status_at = Instant::now();
             let mut last_rx_bytes = 0u64;
             let mut last_tx_bytes = 0u64;
             let mut read_error = None;
-            while !shared.stop.load(Ordering::Acquire) {
-                if close_rx.try_recv().is_ok() {
+            while !shared.stop.load(Ordering::Acquire) && !writer.is_finished() {
+                if !matches!(
+                    close_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ) {
                     break;
                 }
 
                 match read_port.read(&mut read_buf) {
-                    Ok(0) => {}
+                    Ok(0) => {
+                        // Windows 的空闲读取返回 TimedOut，零字节表示流已结束。
+                        read_error = Some("串口读取结束".to_string());
+                        break;
+                    }
                     Ok(read) => {
                         shared.rx_bytes.fetch_add(read as u64, Ordering::Relaxed);
                         let capture_error = {
@@ -1494,7 +1629,8 @@ fn spawn_serial_session(
                     }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.kind() == std::io::ErrorKind::TimedOut => {}
+                            || error.kind() == std::io::ErrorKind::TimedOut
+                            || error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(error) => {
                         read_error = Some(format!("串口读取失败: {}", error));
                         break;
@@ -1522,37 +1658,26 @@ fn spawn_serial_session(
             }
 
             shared.stop.store(true, Ordering::Release);
-            let _ = writer.join();
+            let writer_result = writer.join();
             if let Some(error) = read_error {
                 return Err(error);
             }
-            if let Some(error) = writer_error.lock().unwrap().take() {
+            if let Some(error) = shared.writer_error.lock().unwrap().take() {
                 return Err(error);
             }
-            Ok(())
+            writer_result.map_err(|_| "串口写入线程意外退出".to_string())
         })();
 
-        match outcome {
-            Ok(()) => {
-                terminate_channel(
-                    &app_handle,
-                    &session_id,
-                    &channel_lifecycle,
-                    channel_state::TerminalCause::ApplicationClosed,
-                );
-            }
-            Err(error) => {
-                emit_session_error(&app_handle, &session_id, error.clone());
-                let cause = channel_state::TerminalCause::SerialError(error);
-                let reason = cause.reason();
-                if channel_lifecycle.lock().unwrap().terminate(cause) {
-                    connection_log::append(
-                        &session_id,
-                        format!("channel terminal state reason={}", reason),
-                    );
-                }
-            }
-        }
+        let cause = match outcome {
+            Ok(()) => channel_state::TerminalCause::ApplicationClosed,
+            Err(error) => channel_state::TerminalCause::SerialError(error),
+        };
+        *shared.capture.lock().unwrap() = None;
+        shared
+            .lifecycle
+            .send_replace(SerialLifecycle::Closed(cause.reason()));
+        // 串口任务退出后由关闭事件统一更新前端连接状态，包括已连接后的 I/O 失败。
+        terminate_channel(&app_handle, &session_id, &channel_lifecycle, cause);
     })
 }
 
@@ -2730,9 +2855,7 @@ pub async fn connect_ssh_legacy(
     let (tx, rx) = channel::<Vec<u8>>(SSH_INPUT_QUEUE_CAPACITY);
     let (resize_tx, resize_rx) = unbounded_channel::<(u32, u32)>();
     let (close_tx, close_rx) = unbounded_channel::<()>();
-    let (serial_command_tx, serial_command_rx) =
-        sync_channel::<SerialCommand>(SERIAL_COMMAND_QUEUE_CAPACITY);
-    let serial_file_send_active = Arc::new(AtomicBool::new(false));
+    let (serial, serial_command_rx) = SerialRuntimeHandle::new();
     let (transfer_control_tx, transfer_rx) = unbounded_channel::<TerminalTransferControl>();
     let transfer_owned = Arc::new(AtomicBool::new(false));
     let shared_session_slot: SharedSshSessionSlot = Arc::new(Mutex::new(None));
@@ -2750,8 +2873,7 @@ pub async fn connect_ssh_legacy(
         channel_lifecycle: channel_lifecycle.clone(),
         input_encoding,
         input_line_ending,
-        serial_command_tx: (protocol == "serial").then_some(serial_command_tx),
-        serial_file_send_active: (protocol == "serial").then_some(serial_file_send_active.clone()),
+        serial: (protocol == "serial").then(|| serial.clone()),
     };
 
     match protocol {
@@ -2774,7 +2896,7 @@ pub async fn connect_ssh_legacy(
                 serial_command_rx,
                 close_rx,
                 channel_lifecycle,
-                serial_file_send_active,
+                serial.shared,
             ));
             return Ok(runtime_handle);
         }
@@ -2837,9 +2959,7 @@ pub async fn connect_ssh_runtime(
     let (tx, rx) = channel::<Vec<u8>>(SSH_INPUT_QUEUE_CAPACITY);
     let (resize_tx, resize_rx) = unbounded_channel::<(u32, u32)>();
     let (close_tx, close_rx) = unbounded_channel::<()>();
-    let (serial_command_tx, serial_command_rx) =
-        sync_channel::<SerialCommand>(SERIAL_COMMAND_QUEUE_CAPACITY);
-    let serial_file_send_active = Arc::new(AtomicBool::new(false));
+    let (serial, serial_command_rx) = SerialRuntimeHandle::new();
     let (transfer_control_tx, transfer_rx) = unbounded_channel::<TerminalTransferControl>();
     let transfer_owned = Arc::new(AtomicBool::new(false));
     let shared_session_slot: SharedSshSessionSlot = Arc::new(Mutex::new(None));
@@ -2857,8 +2977,7 @@ pub async fn connect_ssh_runtime(
         channel_lifecycle: channel_lifecycle.clone(),
         input_encoding,
         input_line_ending,
-        serial_command_tx: (protocol == "serial").then_some(serial_command_tx),
-        serial_file_send_active: (protocol == "serial").then_some(serial_file_send_active.clone()),
+        serial: (protocol == "serial").then(|| serial.clone()),
     };
 
     let task = match protocol {
@@ -2873,7 +2992,7 @@ pub async fn connect_ssh_runtime(
             serial_command_rx,
             close_rx,
             channel_lifecycle,
-            serial_file_send_active,
+            serial.shared,
         )),
         _ => Some(tokio::spawn(run_ssh_session_task(
             app_handle,
@@ -3159,8 +3278,7 @@ pub async fn open_shared_shell_channel_runtime(
         channel_lifecycle: channel_lifecycle.clone(),
         input_encoding: None,
         input_line_ending: None,
-        serial_command_tx: None,
-        serial_file_send_active: None,
+        serial: None,
     };
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::spawn(run_shared_shell_channel_task(
@@ -3285,7 +3403,7 @@ pub fn write_ssh_runtime(handle: &TerminalRuntimeHandle, data: String) -> Result
     if handle.transfer_owned.load(Ordering::Acquire) {
         return Err("ZMODEM 传输期间终端输入已暂停".to_string());
     }
-    if handle.serial_command_tx.is_none() && data.len() > crate::terminal_input::MAX_INPUT_BYTES {
+    if handle.serial.is_none() && data.len() > crate::terminal_input::MAX_INPUT_BYTES {
         return Err(crate::terminal_input::INPUT_TOO_LARGE.into());
     }
     {
@@ -3299,17 +3417,14 @@ pub fn write_ssh_runtime(handle: &TerminalRuntimeHandle, data: String) -> Result
         }
     }
 
-    let bytes = encode_runtime_input(handle, &data)?;
-    if let Some(serial_tx) = handle.serial_command_tx.as_ref() {
-        if handle
-            .serial_file_send_active
-            .as_ref()
-            .is_some_and(|active| active.load(Ordering::Acquire))
-        {
+    if let Some(serial) = handle.serial.as_ref() {
+        serial.ensure_writable()?;
+        if serial.shared.file_send_active.load(Ordering::Acquire) {
             return Err("串口文件发送期间不能插入普通数据".to_string());
         }
-        return serial_tx
-            .try_send(SerialCommand::Write(bytes))
+        return serial
+            .commands
+            .try_send(SerialCommand::Write(encode_runtime_input(handle, &data)?))
             .map_err(|error| match error {
                 std::sync::mpsc::TrySendError::Full(_) => {
                     "串口发送队列已满，已拒绝继续写入以保护内存".to_string()
@@ -3317,6 +3432,7 @@ pub fn write_ssh_runtime(handle: &TerminalRuntimeHandle, data: String) -> Result
                 std::sync::mpsc::TrySendError::Disconnected(_) => "串口写入通道已关闭".to_string(),
             });
     }
+    let bytes = encode_runtime_input(handle, &data)?;
     let _batch = handle.input_write_lock.lock().unwrap();
     crate::terminal_input::enqueue(&handle.tx, bytes)
 }
@@ -3325,15 +3441,13 @@ pub(crate) async fn control_serial_runtime(
     handle: &TerminalRuntimeHandle,
     request: SerialControlRequest,
 ) -> Result<SerialControlResponse, String> {
-    let tx = handle
-        .serial_command_tx
+    let serial = handle
+        .serial
         .as_ref()
         .ok_or_else(|| "当前会话不是串口会话".to_string())?;
+    serial.ensure_writable()?;
     let is_file_send = matches!(&request, SerialControlRequest::SendFile(_));
-    let file_send_active = handle
-        .serial_file_send_active
-        .as_ref()
-        .ok_or_else(|| "当前会话不是串口会话".to_string())?;
+    let file_send_active = &serial.shared.file_send_active;
     if is_file_send {
         file_send_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -3341,10 +3455,12 @@ pub(crate) async fn control_serial_runtime(
     } else if file_send_active.load(Ordering::Acquire) {
         return Err("串口文件发送期间暂不接受其他写入或控制操作".to_string());
     }
+    let claimed = (!is_file_send).then(|| Arc::new(AtomicBool::new(false)));
     let (respond_to, response_rx) = oneshot::channel();
-    if let Err(error) = tx.try_send(SerialCommand::Control {
+    if let Err(error) = serial.commands.try_send(SerialCommand::Control {
         request,
         respond_to,
+        claimed: claimed.clone(),
     }) {
         if is_file_send {
             file_send_active.store(false, Ordering::Release);
@@ -3354,13 +3470,26 @@ pub(crate) async fn control_serial_runtime(
             std::sync::mpsc::TrySendError::Disconnected(_) => "串口控制通道已关闭".to_string(),
         });
     }
-    if is_file_send {
+    let Some(claimed) = claimed else {
         return Ok(SerialControlResponse::Unit);
-    }
-    tokio::time::timeout(SERIAL_CONTROL_TIMEOUT, response_rx)
-        .await
-        .map_err(|_| "串口控制操作超时".to_string())?
-        .map_err(|_| "串口控制任务未返回结果".to_string())?
+    };
+    await_serial_control(response_rx, &claimed, SERIAL_CONTROL_QUEUE_TIMEOUT).await
+}
+
+async fn await_serial_control<T>(
+    mut response_rx: oneshot::Receiver<Result<T, String>>,
+    claimed: &AtomicBool,
+    queue_timeout: Duration,
+) -> Result<T, String> {
+    let result = match tokio::time::timeout(queue_timeout, &mut response_rx).await {
+        Ok(result) => result,
+        Err(_) if !claimed.swap(true, Ordering::AcqRel) => {
+            return Err("串口操作排队超时，未执行".to_string());
+        }
+        // I/O 已开始后等真实结果，避免报告超时后请求继续执行。
+        Err(_) => response_rx.await,
+    };
+    result.map_err(|_| "串口控制任务未返回结果".to_string())?
 }
 
 #[allow(dead_code)]
@@ -3422,12 +3551,25 @@ pub async fn connect_ssh(
     sftp_state: tauri::State<'_, SftpAppState>,
     id: String,
     config: SshConfig,
+    wait_for_serial_ready: Option<bool>,
 ) -> Result<String, String> {
-    if config.protocol.as_deref().is_some_and(|protocol| protocol.eq_ignore_ascii_case("redis")) {
+    if config
+        .protocol
+        .as_deref()
+        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("redis"))
+    {
         return Err("Redis 会话需要使用 Redis 连接入口".to_string());
     }
+    let wait_for_serial_ready = wait_for_serial_ready.unwrap_or(false)
+        && normalized_protocol(config.protocol.as_deref()) == "serial";
     supervisor
-        .connect(app_handle, sftp_state.inner().clone(), id, config)
+        .connect(
+            app_handle,
+            sftp_state.inner().clone(),
+            id,
+            config,
+            wait_for_serial_ready,
+        )
         .await
 }
 

@@ -29,7 +29,7 @@ const displayValue = computed(() => {
 
 function selectAutomatic() {
   emit('update:mode', 'auto');
-  emit('update:modelValue', props.options[0]?.value || '');
+  emit('update:modelValue', props.options.length === 1 ? props.options[0].value : '');
   open.value = false;
 }
 
