@@ -40,7 +40,8 @@ const SettingsSecurityPane = defineAsyncComponent(() => import('./SettingsSecuri
 const SettingsTerminalPane = defineAsyncComponent(() => import('./SettingsTerminalPane.vue'));
 
 const props = defineProps({
-  visible: Boolean
+  visible: Boolean,
+  backgroundResourcesInUse: { type: Array, default: () => [] }
 });
 
 const emit = defineEmits(['update:visible']);
@@ -94,10 +95,6 @@ const deleteBackgroundResource = async (resourceId) => {
     }
   }
   return false;
-};
-
-const waitForBackgroundRelease = async () => {
-  await new Promise((resolve) => setTimeout(resolve, 50));
 };
 
 const deleteBackgroundResources = async (resourceIds) => {
@@ -219,12 +216,14 @@ function enqueuePreferenceEffect(action) {
   return preferenceEffects;
 }
 async function cleanupUnusedBackgrounds() {
-  if (backgroundImporting.value) return;
-  await waitForBackgroundRelease();
-  // Re-read the latest successful references after the wait: a later setting
-  // may have selected the resource again while this job was queued.
+  if (backgroundImporting.value || !pendingBackgroundCleanupIds.size) return;
+  await nextTick();
+  // 用户可能已重新选中待清理素材。仍在加载或显示的素材等背景组件释放后再清理。
   const keep = getBackgroundResourceIds(loadMainUiSettings());
-  const candidates = [...pendingBackgroundCleanupIds].filter(id => !keep.has(id) && !temporaryBackgroundIds.has(id));
+  keep.forEach(id => pendingBackgroundCleanupIds.delete(id));
+  const candidates = [...pendingBackgroundCleanupIds].filter(id =>
+    !temporaryBackgroundIds.has(id) && !props.backgroundResourcesInUse.includes(id)
+  );
   const failed = new Set(await deleteBackgroundResources(candidates));
   candidates.forEach(id => { if (!failed.has(id)) pendingBackgroundCleanupIds.delete(id); });
 }
@@ -289,6 +288,9 @@ watch(mainUiSettings, persistMainUi, { deep: true, flush: 'post' });
 watch(terminalThemeSettings, persistTerminal, { deep: true, flush: 'post' });
 watch(commandHistorySettings, persistCommandHistory, { deep: true, flush: 'post' });
 watch(backgroundImporting, importing => { if (!importing) { persistMainUi(); enqueuePreferenceEffect(cleanupUnusedBackgrounds); } });
+watch(() => props.backgroundResourcesInUse, () => {
+  if (pendingBackgroundCleanupIds.size) void enqueuePreferenceEffect(cleanupUnusedBackgrounds);
+});
 
 const handleCancel = async () => {
   if (closing.value || backgroundImporting.value || aiPane.value?.isBusy()) return;
@@ -303,7 +305,9 @@ const handleCancel = async () => {
     temporaryBackgroundIds.forEach(id => pendingBackgroundCleanupIds.add(id));
     temporaryBackgroundIds.clear();
     await enqueuePreferenceEffect(cleanupUnusedBackgrounds);
-    if (pendingBackgroundCleanupIds.size) toast.error('部分旧背景文件暂时无法清理，将在下次启动时重试');
+    if ([...pendingBackgroundCleanupIds].some(id => !props.backgroundResourcesInUse.includes(id))) {
+      toast.error('部分旧背景文件暂时无法清理，将在下次启动时重试');
+    }
     emit('update:visible', false);
   } finally { closing.value = false; }
 };

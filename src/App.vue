@@ -975,6 +975,7 @@ const isSyncInputMounted = createOpenedMountState(isSyncInputVisible);
 
 const mainUiSettings = ref(loadMainUiSettings());
 const backgroundAvailable = ref(false);
+const backgroundResourcesInUse = ref([]);
 const backgroundActive = computed(() => mainUiSettings.value.background?.enabled && backgroundAvailable.value);
 watch(backgroundActive, async (active) => {
   await nextTick();
@@ -1406,7 +1407,8 @@ useWindowInteraction({ onResize: measureWorkspace });
       </AlertDialogContent>
     </AlertDialog>
     <div class="app-shell has-floating-surfaces" :class="{ 'has-global-background': backgroundActive }">
-      <GlobalBackground :settings="mainUiSettings.background" @availability-change="backgroundAvailable = $event" />
+      <GlobalBackground :settings="mainUiSettings.background" @availability-change="backgroundAvailable = $event"
+        @resources-in-use-change="backgroundResourcesInUse = $event" />
       <CustomTitlebar :sftp-active="showActiveSftpPanel"
         :sftp-disabled="visibleSessions.length === 0 || !activeSessionSupportsSftp"
         :knowledge-active="showCommandKnowledgePanel" :ai-active="showAiPanel" :ai-busy="!!aiStore.active"
@@ -1516,7 +1518,8 @@ useWindowInteraction({ onResize: measureWorkspace });
         :preferred-runtime-session-id="preferredTunnelRuntimeSessionId" :open-mode="tunnelOpenMode" />
 
       <!-- Settings Modal -->
-      <SettingsModal v-if="isSettingsMounted" v-model:visible="isSettingsVisible" />
+      <SettingsModal v-if="isSettingsMounted" v-model:visible="isSettingsVisible"
+        :background-resources-in-use="backgroundResourcesInUse" />
       <AboutDialog v-if="isAboutMounted" v-model:visible="isAboutVisible" :active-work="hasActiveUpdateWork" />
 
       <SyncInputModal v-if="isSyncInputMounted" v-model:visible="isSyncInputVisible"
