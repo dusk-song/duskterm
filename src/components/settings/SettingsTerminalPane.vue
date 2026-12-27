@@ -10,6 +10,7 @@ import {
 } from '@/components/ui/select';
 import { useTheme } from '@/composables/useTheme';
 import { getTerminalTheme, getTerminalThemeOptions } from '@/utils/terminalTheme';
+import { SCROLLBACK_OPTIONS, resolveScrollback } from '@/utils/terminalPresentation';
 import { computed } from 'vue';
 
 const props = defineProps({
@@ -56,6 +57,11 @@ const updateSessionPresentation = (presentation) => {
   props.terminalThemeSettings.sessionPresentation = presentation;
   emit('preview-change', { ...props.terminalThemeSettings });
 };
+
+const updateScrollback = (lines) => {
+  props.terminalThemeSettings.scrollback = resolveScrollback(lines);
+  emit('preview-change', { ...props.terminalThemeSettings });
+};
 </script>
 
 <template>
@@ -90,6 +96,19 @@ const updateSessionPresentation = (presentation) => {
           <SelectContent>
             <SelectItem value="current">滑动切换（默认）</SelectItem>
             <SelectItem value="classic-tabs">标签页切换</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">历史行数（新终端生效）</span>
+        <Select :model-value="String(terminalThemeSettings.scrollback)" @update:model-value="updateScrollback">
+          <SelectTrigger size="sm" class="terminal-theme-select" aria-label="终端历史行数">
+            <SelectValue placeholder="历史行数" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem v-for="lines in SCROLLBACK_OPTIONS" :key="lines" :value="String(lines)">
+              {{ lines }} 行
+            </SelectItem>
           </SelectContent>
         </Select>
       </div>

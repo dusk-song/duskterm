@@ -12,6 +12,7 @@ import {
   COMPACT_TRANSFER_STATUSES,
   filterTransferItems,
   isActiveTransfer,
+  liveTransferStats,
   isClearableTransfer,
   resolveTransferLocateTarget,
 } from '@/utils/transferPanel';
@@ -159,6 +160,7 @@ const secondaryText = (item) => {
     return item.error || statusLabel(item);
   }
   if (item.status === 'waiting') return '等待传输';
+  if (item.status === 'retrying') return item.direction === 'download' ? '正在恢复下载并校验文件' : '正在重试上传';
   if (item.status === 'negotiating') return item.direction === 'upload' ? '正在准备上传' : '正在准备下载';
 
   const parts = [formatProgressSize(item)];
@@ -169,12 +171,14 @@ const secondaryText = (item) => {
     if (Number.isFinite(finalizingMs)) parts.push(`完成中 ${formatDuration(finalizingMs)}`);
     return parts.join(' · ');
   }
-  if (item.status !== 'paused' && Number(item.rate || 0) > 0) {
-    parts.push(formatRate(item.rate));
+  const stats = liveTransferStats(item, clock.value);
+  if (stats.message) parts.push(stats.message);
+  if (item.status !== 'paused' && stats.rate > 0) {
+    parts.push(formatRate(stats.rate));
   }
   if (Number.isFinite(transferMs)) parts.push(`已传输 ${formatDuration(transferMs)}`);
-  if (item.status !== 'paused' && Number.isFinite(item.etaSeconds)) {
-    parts.push(`剩余 ${formatEta(item.etaSeconds)}`);
+  if (item.status !== 'paused' && Number.isFinite(stats.etaSeconds)) {
+    parts.push(`剩余 ${formatEta(stats.etaSeconds)}`);
   }
   return parts.join(' · ');
 };

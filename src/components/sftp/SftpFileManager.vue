@@ -47,6 +47,7 @@ import {
   startNativeSftpFileDrag
 } from '@/utils/nativeFileDrag';
 import CodeEditor from './CodeEditor.vue';
+import { runEditorRequest, usePlainEditor } from '@/utils/sftpEditor';
 import EditorStatusBar from './EditorStatusBar.vue';
 import FileIcon from '@/components/common/FileIcon.vue';
 import IconButton from '@/components/common/IconButton.vue';
@@ -175,6 +176,7 @@ const editorRef = ref(null);
 const editorStatusRef = ref(null);
 const editorDirty = ref(false);
 const editorOpenRequestId = ref(0);
+let pendingEditorRead = null;
 const editorFilePath = ref('');
 const editorLanguage = ref('plaintext');
 const editorContent = ref('');
@@ -513,6 +515,7 @@ const beginTransferTask = (task) => {
   task.rate = 0;
   task.etaSeconds = null;
   task.telemetrySamples = [];
+  task.lastProgressAt = null;
   task.transferStartedAt = null;
   task.finalizingStartedAt = null;
   task.transferElapsedMs = null;
@@ -612,6 +615,7 @@ const localTime = (record) => formatLocalTime(record?.modified || 0);
 const permissionText = (record) => formatPermissions(record?.permissions || 0);
 const hasWritePermission = (permissions) => ((permissions || 0) & 0o222) !== 0;
 const editorConnectionLost = computed(() => editorVisible.value && activeSessionStatus.value !== 'connected');
+const plainEditor = computed(() => usePlainEditor(editorMeta.size, editorContent.value));
 const editorCanSave = computed(() => !editorReadonly.value && !editorSaving.value && !editorLoading.value && editorDirty.value && !editorConnectionLost.value);
 
 function patchDirectoryItem(nextEntry) {
@@ -636,6 +640,9 @@ function isDisconnectError(err) {
     || text.includes('session closed')
     || text.includes('disconnect')
     || text.includes('channel')
+    || text.includes('sender dropped')
+    || text.includes('senderror')
+    || text.includes('recverror')
     || text.includes('broken pipe');
 }
 
@@ -865,7 +872,7 @@ async function syncVisibleSessionState(options = {}) {
   }
 }
 
-async function ensureSftpReady() {
+async function ensureSftpReady({ probe = true } = {}) {
   const sessionId = props.sessionId;
   if (!sessionId || activeSessionStatus.value !== 'connected') return false;
   const recover = async () => {
@@ -878,6 +885,7 @@ async function ensureSftpReady() {
   };
   if (pendingSftpReconnect(sessionId)) return recover();
   if (!connected.value || !sshStore.isSftpConnected(sessionId)) return recover();
+  if (!probe) return true;
   try {
     await invokeCommand('sftp_exists', { sessionId, path: currentPath.value || '/' });
     return true;
@@ -997,7 +1005,17 @@ function isContextActionDisabled(action, record) {
   return false;
 }
 
+function cancelPendingEditorRead() {
+  const request = pendingEditorRead;
+  pendingEditorRead = null;
+  if (request) {
+    // 读取可能已经完成，此时后端没有待取消的任务。
+    void invokeCommand('sftp_cancel_transfer', request).catch(() => {});
+  }
+}
+
 function closeEditorState() {
+  cancelPendingEditorRead();
   editorOpenRequestId.value += 1;
   editorStatusRef.value?.setCursor?.({ line: 1, column: 1 });
   editorVisible.value = false;
@@ -1356,6 +1374,38 @@ async function showProperties(record) {
   });
 }
 
+function requestEditorFile(command, payload, generation) {
+  const { sessionId, path } = payload;
+  const current = () => !disposed && generation === editorOpenRequestId.value
+    && props.sessionId === sessionId && editorFilePath.value === path;
+  const ready = () => ensureSftpReady({ probe: false });
+  return runEditorRequest({
+    ready, current, recoverable: isRecoverableSftpError,
+    recover() {
+      connected.value = false;
+      sshStore.markSftpDisconnected(sessionId);
+      return ready();
+    },
+    async execute() {
+      const reqId = crypto.randomUUID();
+      const reading = command === 'sftp_open_text_file';
+      const token = { sessionId, reqId: `editor-${reqId}` };
+      if (reading) pendingEditorRead = token;
+      try {
+        return await invokeCommand(command, { ...payload, reqId });
+      } finally {
+        if (pendingEditorRead === token) pendingEditorRead = null;
+      }
+    }
+  }).catch(error => {
+    const message = String(error);
+    if (message.startsWith('[EDITOR_CONNECT]')) {
+      throw new Error(message.replace('[EDITOR_CONNECT]', '编辑连接建立失败，'));
+    }
+    throw error;
+  });
+}
+
 async function openEditor(record) {
   if (!record || record.is_dir) return;
 
@@ -1365,12 +1415,11 @@ async function openEditor(record) {
     return;
   }
 
-  const ready = await ensureSftpReady();
-  if (!ready) {
-    toast.error('SFTP 会话不可用，无法打开文件编辑器');
-    return;
-  }
-
+  if (editorSaving.value || editorDirty.value) return;
+  cancelPendingEditorRead();
+  // 在任何异步等待之前固定会话、路径和请求代次，连接恢复期间也可以关闭或切换。
+  const sessionId = props.sessionId;
+  const started = performance.now();
   const requestId = editorOpenRequestId.value + 1;
   editorOpenRequestId.value = requestId;
   editorFilePath.value = joinRemotePath(currentPath.value, record.name);
@@ -1392,11 +1441,10 @@ async function openEditor(record) {
   editorMeta.group = record.group || '-';
 
   try {
-    const result = await invokeCommand('sftp_open_text_file', {
-      sessionId: props.sessionId,
-      path: editorFilePath.value
-    });
-    if (requestId !== editorOpenRequestId.value) return;
+    const result = await requestEditorFile('sftp_open_text_file', {
+      sessionId, path: editorFilePath.value, sizeHint: editorMeta.size
+    }, requestId);
+    if (!result || requestId !== editorOpenRequestId.value || sessionId !== props.sessionId) return;
     const file = result?.file || {};
     editorContent.value = result?.content || '';
     editorOriginalContent.value = editorContent.value;
@@ -1410,7 +1458,8 @@ async function openEditor(record) {
     editorMeta.permissions = file?.permissions || 0;
     editorMeta.owner = file?.owner || '-';
     editorMeta.group = file?.group || '-';
-    editorReadonly.value = !hasWritePermission(file?.permissions || record.permissions);
+    // 权限值 0 表示不可写，不能回退到目录中缓存的旧权限。
+    editorReadonly.value = !hasWritePermission(file?.permissions ?? record.permissions);
     patchDirectoryItem(file);
   } catch (err) {
     if (requestId !== editorOpenRequestId.value) return;
@@ -1420,6 +1469,11 @@ async function openEditor(record) {
   } finally {
     if (requestId === editorOpenRequestId.value) {
       editorLoading.value = false;
+      await nextTick();
+      if (requestId === editorOpenRequestId.value && editorVisible.value) {
+        handleEditorReady();
+        if (import.meta.env.DEV) console.debug('SFTP editor loaded (ms)', Math.round(performance.now() - started));
+      }
     }
   }
 }
@@ -1441,8 +1495,10 @@ function handleEditorCursorChange(position) {
 }
 
 function handleEditorReady() {
+  if (editorLoading.value) return;
+  const generation = editorOpenRequestId.value;
   requestAnimationFrame(() => {
-    if (!editorVisible.value) return;
+    if (!editorVisible.value || generation !== editorOpenRequestId.value) return;
     editorRef.value?.resize?.();
     editorRef.value?.focus?.();
   });
@@ -1499,49 +1555,26 @@ async function saveEditor(contentOverride) {
     return;
   }
 
-  if (content.length === 0 && editorOriginalContent.value.length > 0) {
-    const confirmEmpty = await confirmEmptyEditorSave();
-    if (!confirmEmpty) return;
-  }
-
   editorSaving.value = true;
-  const toastKey = `editor-save-${editorFilePath.value}`;
+  const toastKey = `editor-save-${saveSessionId}-${saveGeneration}`;
   try {
-    const ready = await ensureSftpReady();
-    if (!ready) {
-      toast.error('SFTP 会话不可用，未保存内容已保留');
-      return;
+    if (content.length === 0 && editorOriginalContent.value.length > 0) {
+      if (!await confirmEmptyEditorSave()) return;
     }
-    if (
-      saveGeneration !== editorOpenRequestId.value
-      || saveSessionId !== props.sessionId
-      || savePath !== editorFilePath.value
-    ) return;
-
-    toast.loading({ content: '保存中...', key: toastKey, duration: 0 });
-    const payload = {
+    if (saveGeneration !== editorOpenRequestId.value || saveSessionId !== props.sessionId) return;
+    const loadingId = toast.loading({ content: '保存中...', key: toastKey, duration: 0 });
+    const result = await requestEditorFile('sftp_save_text_file', {
       sessionId: saveSessionId,
       path: savePath,
       content,
-      expectedCasToken: editorCasToken.value
-    };
-    let result;
-    try {
-      result = await invokeCommand('sftp_save_text_file', payload);
-    } catch (error) {
-      if (!isRecoverableSftpError(error) || saveSessionId !== props.sessionId) throw error;
-      connected.value = false;
-      sshStore.markSftpDisconnected(saveSessionId);
-      const reconnected = await ensureSftpReady();
-      if (!reconnected) throw error;
-      result = await invokeCommand('sftp_save_text_file', payload);
+      expectedCasToken: editorCasToken.value,
+      sizeHint: editorMeta.size
+    }, saveGeneration);
+    if (!result || saveGeneration !== editorOpenRequestId.value
+      || saveSessionId !== props.sessionId || savePath !== editorFilePath.value) {
+      toast.remove(loadingId);
+      return;
     }
-
-    if (
-      saveGeneration !== editorOpenRequestId.value
-      || saveSessionId !== props.sessionId
-      || savePath !== editorFilePath.value
-    ) return;
 
     const file = result?.file || {};
     const latestContent = editorRef.value?.getValue?.() ?? content;
@@ -1561,14 +1594,16 @@ async function saveEditor(contentOverride) {
     editorLanguage.value = file?.language || editorLanguage.value;
     editorMeta.size = file?.size || content.length;
     editorMeta.modified = file?.modified || 0;
-    editorMeta.permissions = file?.permissions || editorMeta.permissions;
+    editorMeta.permissions = file?.permissions ?? editorMeta.permissions;
     editorMeta.owner = file?.owner || editorMeta.owner;
     editorMeta.group = file?.group || editorMeta.group;
     editorReadonly.value = !hasWritePermission(editorMeta.permissions);
     patchDirectoryItem(file);
     toast.success({ content: '保存成功', key: toastKey });
   } catch (err) {
-    toast.error({ content: `保存失败，未保存内容已保留：${String(err)}`, key: toastKey, duration: 4000 });
+    const stillOpen = saveGeneration === editorOpenRequestId.value && saveSessionId === props.sessionId;
+    const message = stillOpen ? '保存失败，未保存内容已保留' : '先前编辑的文件保存失败';
+    toast.error({ content: `${message}：${String(err)}`, key: toastKey, duration: 6000 });
   } finally {
     if (saveGeneration === editorOpenRequestId.value) editorSaving.value = false;
   }
@@ -1881,6 +1916,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   disposed = true;
+  closeEditorState();
   hideRowTooltip();
   pendingFileDrag = null;
   cachePanelState();
@@ -2083,6 +2119,7 @@ onUnmounted(() => {
             </div>
             <div class="editor-toolbar-meta">
               <span class="editor-chip" v-if="editorReadonly">只读</span>
+              <span class="editor-chip editor-chip-muted" v-if="plainEditor && editorLanguage !== 'plaintext'">已暂停语法高亮</span>
               <span class="editor-chip editor-chip-warning" v-if="editorDirty">未保存</span>
               <span class="editor-chip editor-chip-muted" v-if="editorSaving">保存中</span>
               <span class="editor-chip editor-chip-warning" v-if="editorConnectionLost">连接已断开，内容已保留</span>
@@ -2098,9 +2135,10 @@ onUnmounted(() => {
             </div>
           </div>
           <div v-if="editorLoading" class="big-file-loading">正在读取文件...</div>
-          <div v-else class="editor-surface">
-            <CodeEditor ref="editorRef" :model-value="editorContent" :language="editorLanguage"
-              :readonly="editorReadonly || editorSaving" class="editor-ace"
+          <div v-show="!editorLoading" class="editor-surface">
+            <CodeEditor v-if="editorVisible" :key="editorOpenRequestId" ref="editorRef"
+              :model-value="editorContent" :language="editorLanguage" :plain="plainEditor"
+              :readonly="editorLoading || editorReadonly || editorSaving" class="editor-ace"
               @dirty-change="handleEditorDirtyChange" @cursor-change="handleEditorCursorChange"
               @ready="handleEditorReady" @save="saveEditor" />
           </div>

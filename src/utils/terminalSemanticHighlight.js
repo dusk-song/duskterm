@@ -1,4 +1,4 @@
-import { stringOffsetToColumn } from './terminalSearch';
+import { stringOffsetToColumn } from './terminalSearch.js';
 
 // Longer structured tokens come first so URLs, paths and timestamps keep a
 // single color even when they contain another recognizable value.
@@ -15,6 +15,8 @@ const MATCH_PATTERN = new RegExp([
   String.raw`(?<quantity>(?<![\w.])\d+(?:\.\d+)?[ \t]?(?:[KMGTPE]i?B|kB|B|bytes?|ms|µs|ns|s|min|h|%)(?![\w.]))`,
 ].join('|'), 'g');
 const MAX_DECORATIONS = 160;
+// 快速滚屏时合并约两帧内的刷新，停止输出后仍会补齐最后一屏。
+const MIN_REFRESH_MS = 32;
 const MAX_MATCHES_PER_LINE = 12;
 const MAX_CACHED_HISTORY_ROWS = 8192;
 const MATCH_PRIORITY = { error: 0, warning: 0, success: 1, info: 1, ip: 2, url: 2, path: 2,
@@ -92,6 +94,8 @@ export class SemanticHighlightAddon {
     this.lastViewport = null;
     this.disposables = [];
     this.pending = false;
+    this.refreshTimer = null;
+    this.lastRefresh = -Infinity;
   }
 
   activate(term) {
@@ -127,20 +131,32 @@ export class SemanticHighlightAddon {
   }
 
   invalidate(resetHistory = false) {
+    this.cancelRefresh();
     this.clear();
     if (resetHistory) this.clearHistory();
     this.schedule();
   }
 
+  cancelRefresh() {
+    clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    this.pending = false;
+    this.lastRefresh = -Infinity;
+  }
+
   schedule() {
     if (this.pending || !this.active || !this.term || this.term.buffer.active.type !== 'normal') return;
     this.pending = true;
-    // xterm schedules its renderer with requestAnimationFrame. Coalesce buffer/scroll
-    // events in a microtask so decorations are ready before the following paint.
-    queueMicrotask(() => {
+    const refresh = () => {
+      if (!this.pending) return;
       this.pending = false;
+      this.refreshTimer = null;
+      this.lastRefresh = performance.now();
       this.refresh();
-    });
+    };
+    const delay = this.lastRefresh + MIN_REFRESH_MS - performance.now();
+    if (delay > 0) this.refreshTimer = setTimeout(refresh, delay);
+    else queueMicrotask(refresh);
   }
 
   trackHistory(buffer) {
@@ -299,6 +315,7 @@ export class SemanticHighlightAddon {
   }
 
   dispose() {
+    this.cancelRefresh();
     this.clear();
     this.flushRetiredMarkers();
     this.clearHistory();

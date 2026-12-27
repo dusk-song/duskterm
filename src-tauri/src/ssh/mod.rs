@@ -2095,36 +2095,25 @@ fn build_client_config(
 pub async fn open_sftp_subsystem_for_session(
     shared_session_slot: &SharedSshSessionSlot,
 ) -> Result<russh_sftp::client::SftpSession, String> {
-    open_sftp_subsystem_for_session_traced(shared_session_slot, |_| {}).await
-}
-
-pub async fn open_sftp_subsystem_for_session_traced(
-    shared_session_slot: &SharedSshSessionSlot,
-    report: impl Fn(&'static str) + Send + Sync,
-) -> Result<russh_sftp::client::SftpSession, String> {
     let shared_session = shared_session_slot
         .lock()
         .unwrap()
         .clone()
         .ok_or_else(|| "SSH session not ready for SFTP reuse".to_string())?;
 
-    report("wait_ssh_session");
     let channel = {
         let session = shared_session.lock().await;
-        report("open_channel");
         session
             .channel_open_session()
             .await
             .map_err(|e| format!("Failed to open shared SSH channel: {}", e))?
     };
 
-    report("request_subsystem");
     channel
         .request_subsystem(true, "sftp")
         .await
         .map_err(|e| format!("Failed to request shared sftp subsystem: {}", e))?;
 
-    report("init_sftp");
     russh_sftp::client::SftpSession::new_with_config(
         channel.into_stream(),
         crate::sftp::sftp_client_config(),
@@ -2675,6 +2664,9 @@ async fn run_ssh_session_task(
     let mut received_bytes = 0u64;
 
     loop {
+        // 同一轮 select 使用同一份水位快照；暂停时由 wait_for_capacity 再检查并唤醒。
+        let can_receive = transfer_owned.load(Ordering::Acquire)
+            || crate::terminal_output::can_read(&app_handle, &session_id);
         tokio::select! {
             Some(data) = rx.recv() => {
                 if transfer_owned.load(Ordering::Acquire) {
@@ -2706,8 +2698,8 @@ async fn run_ssh_session_task(
                     connection_log::append(&session_id, format!("channel window change failed error={}", error));
                 }
             }
-            _ = crate::terminal_output::wait_for_capacity(&app_handle, &session_id), if !crate::terminal_output::can_read(&app_handle, &session_id) => {},
-            msg = channel.wait(), if crate::terminal_output::can_read(&app_handle, &session_id) || transfer_owned.load(Ordering::Acquire) => {
+            _ = crate::terminal_output::wait_for_capacity(&app_handle, &session_id), if !can_receive => {},
+            msg = channel.wait(), if can_receive => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
                         received_packets = received_packets.saturating_add(1);
@@ -3129,6 +3121,9 @@ async fn run_shared_shell_channel_task(
     let mut received_packets = 0u64;
     let mut received_bytes = 0u64;
     loop {
+        // 同一轮 select 使用同一份水位快照；暂停时由 wait_for_capacity 再检查并唤醒。
+        let can_receive = transfer_owned.load(Ordering::Acquire)
+            || crate::terminal_output::can_read(&app_handle, &channel_id);
         tokio::select! {
             Some(data) = rx.recv() => {
                 if transfer_owned.load(Ordering::Acquire) {
@@ -3148,8 +3143,8 @@ async fn run_shared_shell_channel_task(
                 connection_log::append(&channel_id, format!("shared channel window change cols={} rows={}", cols, rows));
                 let _ = channel.window_change(cols, rows, 0, 0).await;
             }
-            _ = crate::terminal_output::wait_for_capacity(&app_handle, &channel_id), if !crate::terminal_output::can_read(&app_handle, &channel_id) => {},
-            msg = channel.wait(), if crate::terminal_output::can_read(&app_handle, &channel_id) || transfer_owned.load(Ordering::Acquire) => match msg {
+            _ = crate::terminal_output::wait_for_capacity(&app_handle, &channel_id), if !can_receive => {},
+            msg = channel.wait(), if can_receive => match msg {
                 Some(ChannelMsg::Data { data }) => {
                     received_packets = received_packets.saturating_add(1);
                     received_bytes = received_bytes.saturating_add(data.len() as u64);

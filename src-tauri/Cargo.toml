@@ -106,3 +106,8 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 16
 strip = true
+
+# 仅对高频的 SSH 输出探测使用速度优化，保留其他模块的体积策略。
+[profile.release.package.duskterm-terminal-transfer]
+opt-level = 3
+codegen-units = 1

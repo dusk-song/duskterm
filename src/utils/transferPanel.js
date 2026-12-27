@@ -62,3 +62,20 @@ export function resolveTransferLocateTarget(item) {
 export function buildRemoteDirectoryCommand(directory) {
   return `cd ${quotePosixShell(directory)} && pwd\r`;
 }
+
+// 传输停滞时后端不会继续发送进度，复用面板时钟更新速率与提示。
+export function liveTransferStats(item, now) {
+  const moving = item.status === 'uploading' || item.status === 'transferring';
+  if (!moving || item.protocol !== 'sftp' || !Number.isFinite(item.lastProgressAt)) {
+    return { rate: item.rate, etaSeconds: item.etaSeconds };
+  }
+  const idle = Math.max(0, now - item.lastProgressAt);
+  if (idle >= 2000) {
+    const message = idle >= 5000 ? '网络或服务器响应缓慢' : idle >= 3000 ? '等待服务器响应' : '';
+    return { rate: 0, etaSeconds: null, message };
+  }
+  const rate = item.rate * Math.min(1, (2000 - idle) / 1000);
+  const etaSeconds = rate > 0 && item.total > item.loaded
+    ? Math.ceil((item.total - item.loaded) / rate) : null;
+  return { rate, etaSeconds };
+}

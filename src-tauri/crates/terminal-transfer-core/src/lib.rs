@@ -72,7 +72,15 @@ impl ZmodemProbe {
             let Some(relative) = combined[index..].iter().position(|byte| *byte == ZPAD) else {
                 break;
             };
-            let start = index + relative;
+            let padding = index + relative;
+            // 同一段填充只有一个候选头，失败后整段跳过，避免重复扫描长分隔线。
+            let end = padding
+                + combined[padding..]
+                    .iter()
+                    .position(|byte| *byte != ZPAD)
+                    .unwrap_or(combined.len() - padding);
+            // 协议头最多需要两个前导星号。多出的部分按普通输出即时交付。
+            let start = padding.max(end.saturating_sub(2));
             match parse_candidate(&combined[start..]) {
                 Candidate::Valid { detection } => {
                     return ProbeOutput {
@@ -89,7 +97,7 @@ impl ZmodemProbe {
                         detection: None,
                     };
                 }
-                Candidate::Invalid => index = start + 1,
+                Candidate::Invalid => index = end,
             }
         }
 
@@ -283,6 +291,15 @@ fn parse_candidate(data: &[u8]) -> Candidate {
         _ => return Candidate::Invalid,
     };
 
+    // 非十六进制字符说明已经不是候选头；不能继续缓存其后的整包终端数据。
+    if encoding == HeaderEncoding::Hex16
+        && data[cursor..]
+            .iter()
+            .take(decoded_len)
+            .any(|byte| !byte.is_ascii_hexdigit())
+    {
+        return Candidate::Invalid;
+    }
     let Some((header, _)) = decode_header_bytes(data, cursor, encoding, decoded_len) else {
         return Candidate::Incomplete;
     };

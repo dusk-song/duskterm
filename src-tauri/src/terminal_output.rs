@@ -15,6 +15,8 @@ struct Buffer {
     offset: usize,
     bytes: usize,
     paused: bool,
+    // 下一次读取才确认上一批。IPC 响应丢失后，同一序号重试必须得到完全相同的字节。
+    pending: Option<(u32, usize)>,
 }
 
 impl Buffer {
@@ -22,27 +24,55 @@ impl Buffer {
         let was_empty = self.bytes == 0;
         self.bytes += data.len();
         self.paused |= self.bytes >= HIGH_WATER;
-        self.chunks.push_back(data);
+        // 合并高频小包，限制每个字节单独分配 Vec 时的额外内存。
+        if let Some(tail) = self
+            .chunks
+            .back_mut()
+            .filter(|tail| tail.len() + data.len() <= 8192)
+        {
+            tail.extend_from_slice(&data);
+        } else {
+            self.chunks.push_back(data);
+        }
         was_empty
     }
 
-    fn take(&mut self) -> Vec<u8> {
-        let mut output = Vec::with_capacity(self.bytes.min(READ_SIZE));
-        while output.len() < READ_SIZE {
-            let Some(chunk) = self.chunks.front() else {
-                break;
-            };
-            let amount = (chunk.len() - self.offset).min(READ_SIZE - output.len());
-            output.extend_from_slice(&chunk[self.offset..self.offset + amount]);
-            self.offset += amount;
-            self.bytes -= amount;
-            if self.offset == chunk.len() {
-                self.chunks.pop_front();
-                self.offset = 0;
+    fn read(&mut self, read_id: u32) -> Vec<u8> {
+        if let Some((previous_id, mut remaining)) = self.pending {
+            if previous_id != read_id {
+                self.bytes -= remaining;
+                while remaining > 0 {
+                    let available = self.chunks[0].len() - self.offset;
+                    if remaining < available {
+                        self.offset += remaining;
+                        break;
+                    }
+                    remaining -= available;
+                    self.chunks.pop_front();
+                    self.offset = 0;
+                }
+                self.pending = None;
+                if self.bytes <= LOW_WATER {
+                    self.paused = false;
+                }
             }
         }
-        if self.bytes <= LOW_WATER {
-            self.paused = false;
+        let size = self
+            .pending
+            .map_or(self.bytes.min(READ_SIZE), |(_, size)| size);
+        if size == 0 {
+            return Vec::new();
+        }
+        self.pending = Some((read_id, size));
+        let mut output = Vec::with_capacity(size);
+        let mut offset = self.offset;
+        for chunk in &self.chunks {
+            let amount = (chunk.len() - offset).min(size - output.len());
+            output.extend_from_slice(&chunk[offset..offset + amount]);
+            if output.len() == size {
+                break;
+            }
+            offset = 0;
         }
         output
     }
@@ -105,12 +135,17 @@ pub fn attach_terminal_output(session_id: String, state: State<TerminalOutputSta
 #[tauri::command]
 pub fn read_terminal_output(
     session_id: String,
+    read_id: u32,
     state: State<TerminalOutputState>,
 ) -> tauri::ipc::Response {
     let p = state.0.lock().unwrap().get(&session_id).cloned();
     let bytes = p.map_or_else(Vec::new, |p| {
-        let bytes = p.buffer.lock().unwrap().take();
-        p.drained.notify_waiters();
+        let mut buffer = p.buffer.lock().unwrap();
+        let was_paused = buffer.paused;
+        let bytes = buffer.read(read_id);
+        if was_paused && !buffer.paused {
+            p.drained.notify_waiters();
+        }
         bytes
     });
     tauri::ipc::Response::new(bytes)

@@ -30,10 +30,39 @@ async fn drain_transfer_tasks(runtime_state: &mut SessionRuntimeState) {
     }
 }
 
+// 编辑 I/O 不阻塞会话消息循环。断开时与传输任务一起等待，不能中途打断文件替换或回滚。
+fn spawn_editor_task<T, F, Fut>(
+    state: &mut SessionRuntimeState,
+    req_id: String,
+    respond_to: tokio::sync::oneshot::Sender<Result<T, String>>,
+    run: F,
+) where
+    T: Send + 'static,
+    F: FnOnce(super::state::ManagedSftpRuntime, Arc<std::sync::atomic::AtomicBool>) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    reap_finished_transfer_tasks(state);
+    let transfers = state.transfers.clone();
+    let cancel = transfers.register_cancel_token(&req_id);
+    let runtime = state.sftp.clone();
+    let task_id = req_id.clone();
+    let task = tokio::spawn(async move {
+        let result = match runtime {
+            Some(runtime) => run(runtime, cancel).await,
+            None => Err("SFTP Session not found".to_string()),
+        };
+        transfers.cleanup(&req_id);
+        let _ = respond_to.send(result);
+    });
+    state.transfer_tasks.insert(task_id, task);
+}
+
 pub fn spawn_session_actor(
     session_id: String,
     pending_ssh_hostkey: SharedHostkeyDecision,
-    pending_sftp_hostkey: SharedHostkeyDecision,
+    pending_sftp_hostkey: super::state::SftpHostkeys,
 ) -> SessionActorHandle {
     let (sender, mut receiver) = unbounded_channel::<SessionMessage>();
     let actor_sender = sender.clone();
@@ -282,6 +311,12 @@ pub fn spawn_session_actor(
                     config,
                     respond_to,
                 } => {
+                    // 传输连接必须与当前终端使用相同的主机、账号、跳板和认证信息。
+                    let config = runtime_state
+                        .ssh_config
+                        .as_ref()
+                        .map(sftp::SshConfig::from)
+                        .unwrap_or(config);
                     let result = sftp::connect_sftp_runtime(
                         app_handle,
                         sftp_state,
@@ -366,19 +401,20 @@ pub fn spawn_session_actor(
                     };
                     let _ = respond_to.send(result);
                 }
-                SessionMessage::OpenSftpTextFile { path, respond_to } => {
-                    let result = if let Some(runtime) = runtime_state.sftp.as_ref() {
-                        sftp::sftp_open_text_file_runtime(
-                            &runtime.state,
-                            runtime,
-                            session_id.clone(),
-                            path,
-                        )
-                        .await
-                    } else {
-                        Err("SFTP Session not found".to_string())
-                    };
-                    let _ = respond_to.send(result);
+                SessionMessage::OpenSftpTextFile {
+                    request,
+                    path,
+                    respond_to,
+                } => {
+                    let id = session_id.clone();
+                    spawn_editor_task(
+                        &mut runtime_state,
+                        request.req_id.clone(),
+                        respond_to,
+                        move |runtime, cancel| {
+                            sftp::sftp_open_text_file_runtime(request, runtime, cancel, id, path)
+                        },
+                    );
                 }
                 SessionMessage::WriteSftpFile {
                     path,
@@ -404,25 +440,29 @@ pub fn spawn_session_actor(
                     let _ = respond_to.send(result);
                 }
                 SessionMessage::SaveSftpTextFile {
+                    request,
                     path,
                     content,
                     expected_cas_token,
                     respond_to,
                 } => {
-                    let result = if let Some(runtime) = runtime_state.sftp.as_ref() {
-                        sftp::sftp_save_text_file_runtime(
-                            &runtime.state,
-                            runtime,
-                            session_id.clone(),
-                            path,
-                            content,
-                            expected_cas_token,
-                        )
-                        .await
-                    } else {
-                        Err("SFTP Session not found".to_string())
-                    };
-                    let _ = respond_to.send(result);
+                    let id = session_id.clone();
+                    spawn_editor_task(
+                        &mut runtime_state,
+                        request.req_id.clone(),
+                        respond_to,
+                        move |runtime, cancel| {
+                            sftp::sftp_save_text_file_runtime(
+                                request,
+                                runtime,
+                                cancel,
+                                id,
+                                path,
+                                content,
+                                expected_cas_token,
+                            )
+                        },
+                    );
                 }
                 SessionMessage::SftpExists { path, respond_to } => {
                     let result = if let Some(runtime) = runtime_state.sftp.as_ref() {
@@ -516,33 +556,17 @@ pub fn spawn_session_actor(
                     respond_to,
                 } => {
                     let transfer_session_id = session_id.clone();
-                    let transfer_runtime = runtime_state.sftp.as_ref().map(|runtime| {
-                        (
-                            runtime.state.clone(),
-                            runtime.handle.sftp.clone(),
-                            runtime.handle.session.clone(),
-                            runtime.handle.shared_ssh_session.clone(),
-                        )
-                    });
+                    let transfer_runtime = runtime_state.sftp.clone();
                     let transfers = runtime_state.transfers.clone();
                     let cancel = transfers.register_cancel_token(&req_id);
                     let transfer_req_id = req_id.clone();
                     let cleanup_req_id = req_id.clone();
                     reap_finished_transfer_tasks(&mut runtime_state);
                     let task = tokio::spawn(async move {
-                        let result = if let Some((
-                            runtime_state,
-                            sftp_handle,
-                            client_session,
-                            shared_ssh_session,
-                        )) = transfer_runtime
-                        {
+                        let result = if let Some(runtime) = transfer_runtime {
                             sftp::sftp_download_file_runtime(
                                 window,
-                                &runtime_state,
-                                sftp_handle,
-                                client_session,
-                                shared_ssh_session,
+                                runtime,
                                 cancel,
                                 transfer_session_id,
                                 remote_path,
@@ -566,15 +590,7 @@ pub fn spawn_session_actor(
                     respond_to,
                 } => {
                     let transfer_session_id = session_id.clone();
-                    let transfer_runtime = runtime_state.sftp.as_ref().map(|runtime| {
-                        (
-                            runtime.state.clone(),
-                            runtime.handle.sftp.clone(),
-                            runtime.handle.reused_from_ssh,
-                            runtime.handle.connection_config.clone(),
-                        )
-                    });
-                    let pending_sftp_hostkey = runtime_state.security.pending_sftp_hostkey.clone();
+                    let transfer_runtime = runtime_state.sftp.clone();
                     let transfers = runtime_state.transfers.clone();
                     let cancel = transfers.register_cancel_token(&req_id);
                     let transfer_req_id = req_id.clone();
@@ -589,18 +605,12 @@ pub fn spawn_session_actor(
                         total_size,
                     };
 
-                    if let Some((sftp_state, sftp_handle, reused_from_ssh, connection_config)) =
-                        transfer_runtime
-                    {
+                    if let Some(runtime) = transfer_runtime {
                         reap_finished_transfer_tasks(&mut runtime_state);
                         let task = tokio::spawn(async move {
                             let _ = sftp::sftp_drag_download_stream_runtime(
                                 window,
-                                sftp_state,
-                                sftp_handle,
-                                reused_from_ssh,
-                                connection_config,
-                                pending_sftp_hostkey,
+                                runtime,
                                 cancel,
                                 transfer_session_id,
                                 remote_path,
@@ -627,38 +637,17 @@ pub fn spawn_session_actor(
                     respond_to,
                 } => {
                     let transfer_session_id = session_id.clone();
-                    let transfer_runtime = runtime_state.sftp.as_ref().map(|runtime| {
-                        (
-                            runtime.state.clone(),
-                            runtime.handle.sftp.clone(),
-                            runtime.handle.shared_ssh_session.clone(),
-                            runtime.handle.reused_from_ssh,
-                            runtime.handle.connection_config.clone(),
-                        )
-                    });
-                    let pending_sftp_hostkey = runtime_state.security.pending_sftp_hostkey.clone();
+                    let transfer_runtime = runtime_state.sftp.clone();
                     let transfers = runtime_state.transfers.clone();
                     let cancel = transfers.register_cancel_token(&req_id);
                     let transfer_req_id = req_id.clone();
                     let cleanup_req_id = req_id.clone();
                     reap_finished_transfer_tasks(&mut runtime_state);
                     let task = tokio::spawn(async move {
-                        let result = if let Some((
-                            runtime_state,
-                            sftp_handle,
-                            shared_ssh_session,
-                            reused_from_ssh,
-                            connection_config,
-                        )) = transfer_runtime
-                        {
+                        let result = if let Some(runtime) = transfer_runtime {
                             sftp::sftp_upload_file_runtime(
                                 window,
-                                &runtime_state,
-                                sftp_handle,
-                                shared_ssh_session,
-                                reused_from_ssh,
-                                connection_config,
-                                pending_sftp_hostkey,
+                                runtime,
                                 cancel,
                                 transfer_session_id,
                                 local_path,

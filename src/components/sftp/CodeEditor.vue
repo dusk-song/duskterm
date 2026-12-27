@@ -1,22 +1,5 @@
-<script setup>
-import { useTheme } from '@/composables/useTheme';
-import { TooltipHint } from '@/components/ui/tooltip';
-import { getSystemMonoFontFamily } from '@/utils/terminalTheme';
-import ace from 'ace-builds';
-import 'ace-builds/src-noconflict/theme-github';
-import 'ace-builds/src-noconflict/theme-tomorrow_night_bright';
-import {
-  CaseSensitive,
-  ChevronDown,
-  ChevronUp,
-  Regex,
-  Replace,
-  ReplaceAll,
-  WholeWord,
-  X
-} from '@lucide/vue';
-import { nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-
+<script>
+// 模式模块跨弹窗复用，编辑内容和撤销记录仍由各自的 Ace 实例持有。
 const loadedModes = new Set(['ace/mode/text']);
 const MODE_IMPORTS = {
   javascript: () => import('ace-builds/src-noconflict/mode-javascript'),
@@ -113,9 +96,30 @@ function langToAceMode(lang) {
   if (!lang) return 'ace/mode/text';
   return LANG_TO_ACE_MODE[lang] || `ace/mode/${lang}`;
 }
+</script>
+
+<script setup>
+import { useTheme } from '@/composables/useTheme';
+import { TooltipHint } from '@/components/ui/tooltip';
+import { getSystemMonoFontFamily } from '@/utils/terminalTheme';
+import ace from 'ace-builds';
+import 'ace-builds/src-noconflict/theme-github';
+import 'ace-builds/src-noconflict/theme-tomorrow_night_bright';
+import {
+  CaseSensitive,
+  ChevronDown,
+  ChevronUp,
+  Regex,
+  Replace,
+  ReplaceAll,
+  WholeWord,
+  X
+} from '@lucide/vue';
+import { nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 
 const props = defineProps({
   modelValue: String,
+  plain: { type: Boolean, default: false },
   language: { type: String, default: 'plaintext' },
   readonly: { type: Boolean, default: false }
 });
@@ -193,9 +197,9 @@ function applyPerformanceOptions() {
   editorInstance.setOptions({
     useWorker: false,
     highlightActiveLine: true,
-    highlightSelectedWord: true,
-    displayIndentGuides: true,
-    showFoldWidgets: true,
+    highlightSelectedWord: !props.plain,
+    displayIndentGuides: !props.plain,
+    showFoldWidgets: !props.plain,
     animatedScroll: false,
     enableBasicAutocompletion: false,
     enableLiveAutocompletion: false,
@@ -464,8 +468,13 @@ function setValue(value = '', options = {}) {
   const nextValue = value || '';
   _externalValue = nextValue;
   _suppressChange = true;
-  editorInstance.setValue(nextValue, -1);
-  _suppressChange = false;
+  try {
+    // 预先挂载时文档为空。回填后清空撤销历史，避免 Ctrl+Z 回到加载占位内容。
+    editorInstance.getSession().setValue(nextValue);
+    editorInstance.navigateFileStart();
+  } finally {
+    _suppressChange = false;
+  }
   if (options.clean) {
     editorInstance.getSession().getUndoManager()?.markClean?.();
     setDirty(false);
@@ -506,17 +515,34 @@ defineExpose({
   resize
 });
 
-onMounted(async () => {
-  if (!editorContainer.value) return;
+async function updateMode() {
+  const instance = editorInstance;
+  if (!instance) return;
+  const mode = props.plain ? 'ace/mode/text' : langToAceMode(props.language);
+  if (mode === 'ace/mode/text') {
+    instance.getSession().setMode(mode);
+    return;
+  }
+  try {
+    await ensureModeLoaded(mode);
+    if (instance !== editorInstance || props.plain || mode !== langToAceMode(props.language)) return;
+    instance.getSession().setMode(loadedModes.has(mode) ? mode : 'ace/mode/text');
+  } catch {
+    // 语法模块按需加载失败时，编辑和保存功能仍然可用。
+    if (instance === editorInstance && mode === langToAceMode(props.language)) {
+      instance.getSession().setMode('ace/mode/text');
+    }
+  }
+}
 
-  const mode = langToAceMode(props.language);
-  await ensureModeLoaded(mode);
+onMounted(() => {
   if (!editorContainer.value) return;
 
   _externalValue = props.modelValue || '';
   editorInstance = ace.edit(editorContainer.value, {
     value: _externalValue,
-    mode,
+    mode: 'ace/mode/text',
+    useWorker: false,
     theme: aceTheme(),
     readOnly: props.readonly,
     fontSize: 14,
@@ -527,6 +553,7 @@ onMounted(async () => {
   });
 
   applyPerformanceOptions();
+  void updateMode();
 
   _resizeObs = new ResizeObserver(scheduleEditorResize);
   _resizeObs.observe(editorContainer.value);
@@ -587,18 +614,16 @@ onUnmounted(() => {
   editorInstance = null;
 });
 
+watch(() => [props.language, props.plain], () => {
+  applyPerformanceOptions();
+  void updateMode();
+});
+
 watch(() => props.modelValue, (value) => {
   if (!editorInstance) return;
   const nextValue = value || '';
   if (_externalValue === nextValue) return;
   setValue(nextValue, { clean: true });
-});
-
-watch(() => props.language, async (language) => {
-  if (!editorInstance) return;
-  const mode = langToAceMode(language);
-  await ensureModeLoaded(mode);
-  editorInstance.getSession().setMode(mode);
 });
 
 watch(() => props.readonly, (readonly) => {

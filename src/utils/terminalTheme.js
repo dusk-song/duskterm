@@ -5,6 +5,7 @@ import {
   savePreference
 } from './preferences';
 import {
+  resolveScrollback,
   resolveTerminalSessionPresentation,
   TERMINAL_SESSION_PRESENTATIONS
 } from './terminalPresentation';
@@ -170,6 +171,7 @@ function loadTerminalThemeSettings() {
   const settings = loadPreference('terminalTheme');
   return {
     ...settings,
+    scrollback: resolveScrollback(settings?.scrollback),
     theme: resolveTerminalThemeKey(settings.theme),
     rightClickBehavior: resolveTerminalRightClickBehavior(settings.rightClickBehavior),
     sessionPresentation: resolveTerminalSessionPresentation(settings.sessionPresentation)
@@ -179,6 +181,7 @@ function loadTerminalThemeSettings() {
 function saveTerminalThemeSettings(settings) {
   return savePreference('terminalTheme', {
     ...settings,
+    scrollback: resolveScrollback(settings?.scrollback),
     theme: resolveTerminalThemeKey(settings?.theme),
     rightClickBehavior: resolveTerminalRightClickBehavior(settings?.rightClickBehavior),
     sessionPresentation: resolveTerminalSessionPresentation(settings?.sessionPresentation)

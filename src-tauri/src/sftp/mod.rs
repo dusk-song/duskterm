@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
+use crate::session::state::{ManagedSftpRuntime, SftpConnectionCache, SftpHostkeys};
 use crate::{connection_log, ssh, ssh_algorithms};
 use encoding_rs::{GBK, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use russh::{
@@ -18,21 +18,28 @@ use russh_sftp::{
 };
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, Window};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use zeroize::Zeroize;
+mod editor_io;
+use editor_io::EditorIo;
+pub use editor_io::EditorRequest;
+mod pipeline;
 mod transfer_io;
+use pipeline::{AdaptiveWindow, UploadTarget};
 use transfer_io::{traced_transfer_step, transfer_step};
 const SFTP_TRANSFER_BUFFER_SIZE: usize = 256 * 1024;
+// 为 SFTP 包头和文件句柄预留空间，避免 256 KiB 整块反复拆成大包和很小的尾包。
+const SFTP_UPLOAD_BUFFER_SIZE: usize = SFTP_TRANSFER_BUFFER_SIZE - 1024;
 pub(crate) const SFTP_TRANSFER_CHANNEL_SIZE: usize = 8;
-const SFTP_MAX_CONCURRENT_WRITES: usize = 64;
+// 高层 File 仅用于在线编辑、兼容模式等，普通上传由单独的确认窗口调度。
+const SFTP_MAX_CONCURRENT_WRITES: usize = 8;
 const SFTP_FALLBACK_READ_SIZE: usize = 32 * 1024;
-const SFTP_TARGET_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
-const SFTP_MIN_CONCURRENT_REQUESTS: usize = 8;
-const SFTP_MAX_CONCURRENT_REQUESTS: usize = 64;
+// 单任务最多 2 MiB 在途数据，初始小窗口，避免慢链路上积压几十秒的写入。
+const SFTP_TARGET_IN_FLIGHT_BYTES: usize = 2 * 1024 * 1024;
+const SFTP_MAX_CONCURRENT_REQUESTS: usize = 32;
 const SFTP_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
-const SFTP_PROGRESS_EMIT_STEP_BYTES: u64 = 2 * 1024 * 1024;
 
 pub enum SftpStreamMessage {
     Data(Vec<u8>),
@@ -67,8 +74,8 @@ const INLINE_EDITOR_MAX_CONCURRENT_READS: usize = 8;
 const MAX_LIST_CACHE_PER_SESSION: usize = 40;
 
 fn should_emit_transfer_progress(last_emit: &std::time::Instant, bytes_since_emit: u64) -> bool {
-    bytes_since_emit >= SFTP_PROGRESS_EMIT_STEP_BYTES
-        || last_emit.elapsed() >= SFTP_PROGRESS_EMIT_INTERVAL
+    // 高速上传也按时间限频，避免多任务同时刷新进度挤占终端所在的 WebView。
+    bytes_since_emit > 0 && last_emit.elapsed() >= SFTP_PROGRESS_EMIT_INTERVAL
 }
 
 const EDITABLE_TEXT_EXTENSIONS: &[(&str, &str)] = &[
@@ -282,11 +289,14 @@ fn is_probably_binary(bytes: &[u8]) -> bool {
     suspicious * 8 > sample_len
 }
 
+// 同一会话的目录和编辑器共享只读映射，避免每次打开文件都复制所有用户名和组名。
+type UserGroupMaps = (Arc<HashMap<u32, String>>, Arc<HashMap<u32, String>>);
+
 #[derive(Clone)]
 pub struct SftpAppState {
     pub list_cache: Arc<Mutex<HashMap<String, Vec<FileEntry>>>>,
     dir_pagers: Arc<Mutex<HashMap<String, DirectoryPagerState>>>,
-    pub ug_cache: Arc<Mutex<HashMap<String, (HashMap<u32, String>, HashMap<u32, String>)>>>,
+    ug_cache: Arc<Mutex<HashMap<String, UserGroupMaps>>>,
     pub path_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
@@ -295,29 +305,21 @@ pub struct SftpConnectionHandle {
     pub session: Option<Arc<client::Handle<DummyHandler>>>,
     pub jump_session: Option<Arc<client::Handle<DummyHandler>>>,
     pub keepalive: Option<ssh::supervisor::KeepaliveTask>,
-    pub reused_from_ssh: bool,
-    pub connection_config: SshConfig,
+    // 仅共享目录连接需要为首次独立传输保留凭据。
+    transfer_config: Option<SshConfig>,
     pub shared_ssh_session: Option<crate::ssh::SharedSshSessionSlot>,
-}
-
-#[allow(dead_code)]
-struct TransferSftpSession {
-    sftp: Arc<SftpSession>,
-    owned: Option<Arc<client::Handle<DummyHandler>>>,
-    jump_owned: Option<Arc<client::Handle<DummyHandler>>>,
-    keepalive: Option<ssh::supervisor::KeepaliveTask>,
 }
 
 struct RawTransferSftpSession {
     raw: RawSftpSession,
     max_read_len: Option<usize>,
+    max_write_len: Option<usize>,
+    fsync: bool,
     max_packet_len: Option<usize>,
 }
 
 fn effective_transfer_window(request_size: usize) -> usize {
-    SFTP_TARGET_IN_FLIGHT_BYTES
-        .div_ceil(request_size.max(1))
-        .clamp(SFTP_MIN_CONCURRENT_REQUESTS, SFTP_MAX_CONCURRENT_REQUESTS)
+    (SFTP_TARGET_IN_FLIGHT_BYTES / request_size.max(1)).clamp(1, SFTP_MAX_CONCURRENT_REQUESTS)
 }
 
 fn effective_transfer_size(
@@ -392,6 +394,28 @@ pub struct SshConfig {
     jump_passphrase: Option<String>,
 }
 
+impl From<&ssh::SshConfig> for SshConfig {
+    fn from(active: &ssh::SshConfig) -> Self {
+        Self {
+            host: active.host.clone(),
+            port: active.port,
+            username: active.username.clone(),
+            password: active.password.clone(),
+            private_key_path: active.private_key_path.clone(),
+            passphrase: active.passphrase.clone(),
+            connect_timeout: active.connect_timeout.or(Some(10)),
+            keep_alive_interval: active.keep_alive_interval,
+            jump_host: active.jump_host.clone(),
+            jump_port: active.jump_port,
+            jump_username: active.jump_username.clone(),
+            jump_auth_type: active.jump_auth_type.clone(),
+            jump_password: active.jump_password.clone(),
+            jump_private_key_path: active.jump_private_key_path.clone(),
+            jump_passphrase: active.jump_passphrase.clone(),
+        }
+    }
+}
+
 impl Drop for SshConfig {
     fn drop(&mut self) {
         if let Some(ref mut p) = self.password {
@@ -426,7 +450,10 @@ pub struct DummyHandler {
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
+    pending_hostkey: SftpHostkeys,
+    parent_session_id: String,
+    // 已进入身份验证阶段后，任何失败都必须上报，不得降级为共享连接。
+    verification_started: Arc<AtomicBool>,
 }
 
 fn sanitize_optional(value: Option<String>) -> Option<String> {
@@ -468,8 +495,52 @@ fn extract_jump_host(config: &SshConfig) -> Option<JumpHostConfig> {
     })
 }
 
+// 握手可能被取消或超时，退出时仅清理该次请求，防止迟到的确认误用。
+struct HostkeyPrompt<'a> {
+    handler: &'a DummyHandler,
+    token: String,
+    id: String,
+}
+
+impl Drop for HostkeyPrompt<'_> {
+    fn drop(&mut self) {
+        self.handler
+            .pending_hostkey
+            .lock()
+            .unwrap()
+            .remove(&self.token);
+        let _ = self
+            .handler
+            .app_handle
+            .emit("sftp-hostkey-finished", &self.id);
+    }
+}
+
 impl client::Handler for DummyHandler {
     type Error = russh::Error;
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        // 只记录断开原因，不写入远端提供的自由文本、文件内容或凭据。
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                connection_log::append(
+                    &self.session_id,
+                    format!("sftp ssh peer disconnect reason={:?}", info.reason_code),
+                );
+                Ok(())
+            }
+            client::DisconnectReason::Error(error) => {
+                connection_log::append(
+                    &self.session_id,
+                    format!("sftp ssh transport ended error={error}"),
+                );
+                Err(error)
+            }
+        }
+    }
 
     async fn kex_done(
         &mut self,
@@ -498,6 +569,7 @@ impl client::Handler for DummyHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        self.verification_started.store(true, Ordering::Release);
         let PublicKeyOrCertificate::PublicKey {
             key: server_public_key,
             ..
@@ -510,113 +582,65 @@ impl client::Handler for DummyHandler {
             return Ok(false);
         };
 
-        match check_known_hosts_path(
+        let warning = match check_known_hosts_path(
             &self.host,
             self.port,
             server_public_key,
             &self.known_hosts_path,
         ) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                let (tx, rx) = oneshot::channel::<bool>();
-                {
-                    let mut pending = self.pending_hostkey.lock().unwrap();
-                    *pending = Some(tx);
-                }
-
-                let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
-                let algorithm = server_public_key.algorithm().to_string();
-
-                let _ = self.app_handle.emit(
-                    "sftp-hostkey-request",
-                    serde_json::json!({
-                        "sessionId": self.session_id,
-                        "host": self.host,
-                        "port": self.port,
-                        "fingerprint": fingerprint,
-                        "algorithm": algorithm,
-                        "confirmCommand": "confirm_sftp_hostkey",
-                    }),
-                );
-
-                let decision = tokio::time::timeout(Duration::from_secs(30), rx).await;
-                let accepted = matches!(decision, Ok(Ok(true)));
-
-                {
-                    let mut pending = self.pending_hostkey.lock().unwrap();
-                    pending.take();
-                }
-
-                if accepted {
-                    if let Err(error) = append_known_host(
-                        &self.host,
-                        self.port,
-                        server_public_key,
-                        &self.known_hosts_path,
-                    ) {
-                        let _ = self.app_handle.emit(
-                            &format!("sftp-error-{}", self.session_id),
-                            format!("Failed to save host key: {}", error),
-                        );
-                    }
-                    Ok(true)
-                } else {
-                    let _ = self.app_handle.emit(
-                        &format!("sftp-error-{}", self.session_id),
-                        "Host key not trusted. Connection cancelled.".to_string(),
-                    );
-                    Ok(false)
-                }
-            }
-            Err(error) => {
-                // Key mismatch — prompt user with warning instead of rejecting
-                let (tx, rx) = oneshot::channel::<bool>();
-                {
-                    let mut pending = self.pending_hostkey.lock().unwrap();
-                    *pending = Some(tx);
-                }
-
-                let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
-                let algorithm = server_public_key.algorithm().to_string();
-
-                let _ = self.app_handle.emit(
-                    "sftp-hostkey-request",
-                    serde_json::json!({
-                        "sessionId": self.session_id,
-                        "host": self.host,
-                        "port": self.port,
-                        "fingerprint": fingerprint,
-                        "algorithm": algorithm,
-                        "confirmCommand": "confirm_sftp_hostkey",
-                        "warning": format!("主机密钥与已保存的不匹配！可能是代理/堡垒机或中间人攻击。\n原始错误: {}", error),
-                    }),
-                );
-
-                let decision = tokio::time::timeout(Duration::from_secs(30), rx).await;
-                let accepted = matches!(decision, Ok(Ok(true)));
-
-                {
-                    let mut pending = self.pending_hostkey.lock().unwrap();
-                    pending.take();
-                }
-
-                if accepted {
-                    let _ = append_known_host(
-                        &self.host,
-                        self.port,
-                        server_public_key,
-                        &self.known_hosts_path,
-                    );
-                    Ok(true)
-                } else {
-                    let _ = self.app_handle.emit(
-                        &format!("sftp-error-{}", self.session_id),
-                        "Host key not trusted. Connection cancelled.".to_string(),
-                    );
-                    Ok(false)
-                }
-            }
+            Ok(true) => return Ok(true),
+            Ok(false) => None,
+            Err(error) => Some(format!(
+                "主机密钥验证失败，请核对指纹，警惕中间人攻击。\n{error}"
+            )),
+        };
+        let token = uuid::Uuid::new_v4().to_string();
+        let prompt = HostkeyPrompt {
+            id: format!("{}::sftp-key::{token}", self.parent_session_id),
+            token,
+            handler: self,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.pending_hostkey
+            .lock()
+            .unwrap()
+            .insert(prompt.token.clone(), tx);
+        if self
+            .app_handle
+            .emit(
+                "sftp-hostkey-request",
+                serde_json::json!({
+                    "sessionId": prompt.id,
+                    "host": self.host,
+                    "port": self.port,
+                    "fingerprint": server_public_key.fingerprint(HashAlg::Sha256).to_string(),
+                    "algorithm": server_public_key.algorithm().to_string(),
+                    "confirmCommand": "confirm_sftp_hostkey",
+                    "warning": warning,
+                }),
+            )
+            .is_err()
+        {
+            return Ok(false);
         }
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(30), rx).await,
+            Ok(Ok(true))
+        ) {
+            return Ok(false);
+        }
+        if let Err(error) = append_known_host(
+            &self.host,
+            self.port,
+            server_public_key,
+            &self.known_hosts_path,
+        ) {
+            let _ = self.app_handle.emit(
+                &format!("sftp-error-{}", self.session_id),
+                format!("Failed to save host key: {error}"),
+            );
+        }
+        Ok(true)
     }
 }
 
@@ -641,10 +665,11 @@ fn build_client_config(
     keep_alive_interval: Option<u64>,
     profile: ssh_algorithms::NegotiationProfile,
 ) -> Arc<client::Config> {
-    let mut client_config = ssh_algorithms::build_client_config(keep_alive_interval, profile);
-    client_config.window_size = 64 * 1024 * 1024;
-    client_config.maximum_packet_size = 1024 * 1024;
-    Arc::new(client_config)
+    // 使用 russh 的标准 SSH 窗口和包长，SFTP 在其上单独管理并发。
+    Arc::new(ssh_algorithms::build_client_config(
+        keep_alive_interval,
+        profile,
+    ))
 }
 
 async fn connect_handle<H, A>(
@@ -732,7 +757,7 @@ pub async fn connect_sftp_legacy(
     app_handle: AppHandle,
     state: SftpAppState,
     shared_session_slot: Option<crate::ssh::SharedSshSessionSlot>,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
+    pending_hostkey: SftpHostkeys,
     session_id: String,
     config: SshConfig,
 ) -> Result<SftpConnectionHandle, String> {
@@ -748,23 +773,39 @@ pub async fn connect_sftp_legacy(
                 session: None,
                 jump_session: None,
                 keepalive: None,
-                reused_from_ssh: true,
-                connection_config: config,
+                transfer_config: Some(config),
                 shared_ssh_session: Some(shared_session_slot.clone()),
             });
         }
     }
 
+    connect_dedicated_sftp(
+        &app_handle,
+        pending_hostkey,
+        session_id,
+        &config,
+        Arc::default(),
+    )
+    .await
+}
+
+async fn connect_dedicated_sftp(
+    app_handle: &AppHandle,
+    pending_hostkey: SftpHostkeys,
+    session_id: String,
+    config: &SshConfig,
+    verification_started: Arc<AtomicBool>,
+) -> Result<SftpConnectionHandle, String> {
     let known_hosts_path = app_known_hosts_path()?;
 
-    let mut jump_session = if let Some(jump) = extract_jump_host(&config) {
+    let mut jump_session = if let Some(jump) = extract_jump_host(config) {
         let jump_known_hosts_path = app_known_hosts_path()?;
         let jump_session_id = format!("{}::jump", session_id);
         let jump_host = jump.host.clone();
         let jump_port = jump.port;
 
         let mut jump_handle = connect_with_profile_retry(
-            &app_handle,
+            app_handle,
             &jump_host,
             jump_port,
             config.keep_alive_interval,
@@ -777,6 +818,8 @@ pub async fn connect_sftp_legacy(
                     port: jump_port,
                     known_hosts_path: jump_known_hosts_path.clone(),
                     pending_hostkey: pending_hostkey.clone(),
+                    parent_session_id: session_id.clone(),
+                    verification_started: verification_started.clone(),
                 };
                 async move {
                     connect_handle(
@@ -822,6 +865,8 @@ pub async fn connect_sftp_legacy(
                 port: target_port,
                 known_hosts_path: target_known_hosts_path.clone(),
                 pending_hostkey: pending_hostkey.clone(),
+                parent_session_id: session_id.clone(),
+                verification_started: verification_started.clone(),
             };
             let stream = jump_handle
                 .channel_open_direct_tcpip(target_host.clone(), target_port as u32, "127.0.0.1", 0)
@@ -851,7 +896,7 @@ pub async fn connect_sftp_legacy(
         let target_known_hosts_path = known_hosts_path.clone();
 
         connect_with_profile_retry(
-            &app_handle,
+            app_handle,
             &target_host,
             target_port,
             config.keep_alive_interval,
@@ -864,6 +909,8 @@ pub async fn connect_sftp_legacy(
                     port: target_port,
                     known_hosts_path: target_known_hosts_path.clone(),
                     pending_hostkey: pending_hostkey.clone(),
+                    parent_session_id: session_id.clone(),
+                    verification_started: verification_started.clone(),
                 };
                 async move {
                     connect_handle(
@@ -916,8 +963,7 @@ pub async fn connect_sftp_legacy(
         session: Some(session),
         jump_session,
         keepalive,
-        reused_from_ssh: false,
-        connection_config: config,
+        transfer_config: None,
         shared_ssh_session: None,
     })
 }
@@ -926,7 +972,7 @@ pub async fn connect_sftp_runtime(
     app_handle: AppHandle,
     state: SftpAppState,
     shared_session_slot: Option<crate::ssh::SharedSshSessionSlot>,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
+    pending_hostkey: SftpHostkeys,
     session_id: String,
     config: SshConfig,
 ) -> Result<crate::session::state::ManagedSftpRuntime, String> {
@@ -935,14 +981,17 @@ pub async fn connect_sftp_runtime(
         app_handle,
         runtime_state.clone(),
         shared_session_slot,
-        pending_hostkey,
+        pending_hostkey.clone(),
         session_id,
         config,
     )
     .await?;
 
     Ok(crate::session::state::ManagedSftpRuntime {
-        handle,
+        handle: Arc::new(handle),
+        pending_hostkeys: pending_hostkey,
+        transfer: Default::default(),
+        editor: Default::default(),
         state: runtime_state,
     })
 }
@@ -985,15 +1034,6 @@ pub async fn sftp_read_file_runtime(
     sftp_read_file_legacy(state, &runtime.handle, session_id, path).await
 }
 
-pub async fn sftp_open_text_file_runtime(
-    state: &SftpAppState,
-    runtime: &crate::session::state::ManagedSftpRuntime,
-    session_id: String,
-    path: String,
-) -> Result<SftpOpenTextFileResult, String> {
-    sftp_open_text_file_legacy(state, &runtime.handle, session_id, path).await
-}
-
 pub async fn sftp_write_file_runtime(
     state: &SftpAppState,
     runtime: &crate::session::state::ManagedSftpRuntime,
@@ -1015,59 +1055,10 @@ pub async fn sftp_write_file_runtime(
     .await
 }
 
-pub async fn sftp_save_text_file_runtime(
-    state: &SftpAppState,
-    runtime: &crate::session::state::ManagedSftpRuntime,
-    session_id: String,
-    path: String,
-    content: String,
-    expected_cas_token: String,
-) -> Result<SftpSaveTextFileResult, String> {
-    sftp_save_text_file_legacy(
-        state,
-        &runtime.handle,
-        session_id,
-        path,
-        content,
-        expected_cas_token,
-    )
-    .await
-}
-
-pub async fn sftp_download_file_runtime(
-    window: Window,
-    _state: &SftpAppState,
-    sftp: Arc<SftpSession>,
-    client_session: Option<Arc<client::Handle<DummyHandler>>>,
-    shared_ssh_session: Option<crate::ssh::SharedSshSessionSlot>,
-    cancel: Arc<AtomicBool>,
-    session_id: String,
-    remote_path: String,
-    local_path: String,
-    req_id: String,
-) -> Result<(), String> {
-    sftp_download_file_legacy(
-        window,
-        sftp,
-        client_session,
-        shared_ssh_session,
-        cancel,
-        session_id,
-        remote_path,
-        local_path,
-        req_id,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn sftp_drag_download_stream_runtime(
     window: Window,
-    state: SftpAppState,
-    sftp: Arc<SftpSession>,
-    reused_from_ssh: bool,
-    connection_config: SshConfig,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
+    runtime: ManagedSftpRuntime,
     cancel: Arc<AtomicBool>,
     session_id: String,
     remote_path: String,
@@ -1097,7 +1088,8 @@ pub async fn sftp_drag_download_stream_runtime(
     };
 
     let mut downloaded = 0u64;
-    let result = async {
+
+    let result: Result<(), String> = async {
         ensure_transfer_active(
             &window,
             &cancel,
@@ -1107,61 +1099,27 @@ pub async fn sftp_drag_download_stream_runtime(
             0,
             total_size,
         )?;
-        let transfer_session = transfer_step(
+        // 拖出时操作系统已绑定文件大小，不能接受另一份大小不同的文件。
+        let (handle, attrs) =
+            pipeline::initial_download(&window, &runtime, &session_id, &remote_path, &cancel)
+                .await?;
+        check_download_size(total_size, attrs.size)?;
+        downloaded = pipeline::download_with_recovery(
+            &window,
+            &runtime,
+            &session_id,
+            &req_id,
+            &remote_path,
             &cancel,
-            open_transfer_sftp_session(
-                &state,
-                window.app_handle(),
-                sftp,
-                reused_from_ssh,
-                connection_config,
-                pending_hostkey,
-                &session_id,
-                &req_id,
-            ),
+            handle,
+            attrs,
+            DownloadTarget::drag(&sender),
         )
-        .await??;
-        let mut remote = transfer_session
-            .sftp
-            .open(&remote_path)
-            .await
-            .map_err(|error| format!("Open Error: {error}"))?;
-
-        emit_progress(0, "transferring", None);
-        let mut buffer = vec![0u8; SFTP_TRANSFER_BUFFER_SIZE];
-        let mut last_emit = std::time::Instant::now();
-        let mut last_emit_bytes = 0u64;
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Transfer cancelled".to_string());
-            }
-
-            let read = transfer_step(&cancel, remote.read(&mut buffer))
-                .await?
-                .map_err(|error| format!("Read Error: {error}"))?;
-            if read == 0 {
-                send_sftp_stream_message(&sender, SftpStreamMessage::End, &cancel).await?;
-                wait_for_sftp_stream_completion(&completion, &cancel).await?;
-                emit_progress(downloaded, "success", None);
-                return Ok(());
-            }
-
-            send_sftp_stream_message(
-                &sender,
-                SftpStreamMessage::Data(buffer[..read].to_vec()),
-                &cancel,
-            )
-            .await?;
-            downloaded = downloaded.saturating_add(read as u64);
-
-            if should_emit_transfer_progress(&last_emit, downloaded.saturating_sub(last_emit_bytes))
-            {
-                emit_progress(downloaded, "transferring", None);
-                last_emit = std::time::Instant::now();
-                last_emit_bytes = downloaded;
-            }
-        }
+        .await?;
+        send_sftp_stream_message(&sender, SftpStreamMessage::End, &cancel).await?;
+        wait_for_sftp_stream_completion(&completion, &cancel).await?;
+        emit_progress(downloaded, "success", None);
+        Ok(())
     }
     .await;
 
@@ -1185,6 +1143,13 @@ pub async fn sftp_drag_download_stream_runtime(
     }
 
     result
+}
+
+fn check_download_size(expected: u64, actual: Option<u64>) -> Result<(), String> {
+    if actual != Some(expected) {
+        return Err("远程文件大小缺失或已变化，请刷新后重新下载".into());
+    }
+    Ok(())
 }
 
 async fn wait_for_sftp_stream_completion(
@@ -1235,33 +1200,54 @@ async fn send_sftp_stream_message(
 
 pub async fn sftp_upload_file_runtime(
     window: Window,
-    state: &SftpAppState,
-    sftp: Arc<SftpSession>,
-    shared_ssh_session: Option<crate::ssh::SharedSshSessionSlot>,
-    reused_from_ssh: bool,
-    connection_config: SshConfig,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
+    runtime: ManagedSftpRuntime,
     cancel: Arc<AtomicBool>,
     session_id: String,
     local_path: String,
     remote_path: String,
     req_id: String,
 ) -> Result<(), String> {
-    sftp_upload_file_legacy(
+    ensure_transfer_active(&window, &cancel, &session_id, &req_id, "upload", 0, 0)?;
+    let started = std::time::Instant::now();
+    connection_log::append(
+        &session_id,
+        format!("sftp upload startup request={req_id} stage=open_transport elapsed_ms=0"),
+    );
+    let transfer_session = traced_transfer_step(
+        &cancel,
+        transfer_connection(
+            window.app_handle(),
+            &runtime,
+            &runtime.transfer,
+            &session_id,
+        ),
+        &session_id,
+        "open_transport",
+    )
+    .await??;
+    let transport = if transfer_session.shared_ssh_session.is_some() {
+        "shared"
+    } else {
+        "dedicated"
+    };
+    connection_log::append(&session_id, format!("sftp upload transport={transport}"));
+
+    ensure_transfer_active(&window, &cancel, &session_id, &req_id, "upload", 0, 0)?;
+
+    let result = upload_file(
         window,
-        state,
-        sftp,
-        shared_ssh_session,
-        reused_from_ssh,
-        connection_config,
-        pending_hostkey,
+        &runtime,
+        &transfer_session,
+        started,
         cancel,
         session_id,
         local_path,
         remote_path,
         req_id,
     )
-    .await
+    .await;
+    retire_failed_transport(&runtime.transfer, &transfer_session, &result);
+    result
 }
 
 pub async fn disconnect_sftp_runtime(
@@ -1269,7 +1255,18 @@ pub async fn disconnect_sftp_runtime(
     session_id: String,
 ) -> Result<(), String> {
     if let Some(runtime) = runtime {
-        sftp_disconnect_legacy(&runtime.state, Some(runtime.handle), session_id).await
+        // actor 已等待传输任务退出，此时关闭独立连接及目录连接。
+        for cache in [&runtime.transfer, &runtime.editor] {
+            let transfer = cache.lock().await.take();
+            if let Some(handle) = transfer.and_then(Arc::into_inner) {
+                close_sftp_handle(handle).await;
+            }
+        }
+        if let Some(handle) = Arc::into_inner(runtime.handle) {
+            close_sftp_handle(handle).await;
+        }
+        cleanup_session_state(&runtime.state, &session_id);
+        Ok(())
     } else {
         Ok(())
     }
@@ -1391,207 +1388,92 @@ fn get_sftp_session(handle: &SftpConnectionHandle) -> Arc<SftpSession> {
     handle.sftp.clone()
 }
 
-async fn open_dedicated_sftp_session(
-    app_handle: &AppHandle,
-    _state: &SftpAppState,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
-    session_id: &str,
-    req_id: &str,
-    config: SshConfig,
-) -> Result<TransferSftpSession, String> {
-    let known_hosts_path = app_known_hosts_path()?;
-    let transfer_prompt_id = format!("{}::transfer::{}", session_id, req_id);
-
-    let mut jump_session = if let Some(jump) = extract_jump_host(&config) {
-        let jump_known_hosts_path = app_known_hosts_path()?;
-        let jump_session_id = format!("{}::jump::{}", session_id, req_id);
-        let jump_host = jump.host.clone();
-        let jump_port = jump.port;
-
-        let mut jump_handle = connect_with_profile_retry(
-            app_handle,
-            &jump_host,
-            jump_port,
-            config.keep_alive_interval,
-            |client_config, _profile| {
-                let connect_host = jump_host.clone();
-                let jump_handler = DummyHandler {
-                    app_handle: app_handle.clone(),
-                    session_id: jump_session_id.clone(),
-                    host: jump_host.clone(),
-                    port: jump_port,
-                    known_hosts_path: jump_known_hosts_path.clone(),
-                    pending_hostkey: pending_hostkey.clone(),
-                };
-                async move {
-                    connect_handle(
-                        client_config,
-                        (connect_host.as_str(), jump_port),
-                        jump_handler,
-                        jump.connect_timeout,
-                    )
-                    .await
-                }
-            },
-        )
-        .await?;
-
-        ssh::auth::authenticate_session(
-            &transfer_prompt_id,
-            &mut jump_handle,
-            jump.username,
-            jump.private_key_path,
-            jump.password,
-            jump.passphrase,
-        )
-        .await?;
-
-        Some(jump_handle)
-    } else {
-        None
-    };
-
-    let mut session = if let Some(jump_handle) = jump_session.as_mut() {
-        let target_host = config.host.clone();
-        let target_port = config.port;
-        let target_known_hosts_path = known_hosts_path.clone();
-        let mut profile = app_handle
-            .state::<ssh::SshAppState>()
-            .preferred_profile_for_endpoint(&target_host, target_port);
-
-        loop {
-            let handler = DummyHandler {
-                app_handle: app_handle.clone(),
-                session_id: transfer_prompt_id.clone(),
-                host: target_host.clone(),
-                port: target_port,
-                known_hosts_path: target_known_hosts_path.clone(),
-                pending_hostkey: pending_hostkey.clone(),
-            };
-            let stream = jump_handle
-                .channel_open_direct_tcpip(target_host.clone(), target_port as u32, "127.0.0.1", 0)
-                .await
-                .map_err(|error| format!("SFTP jump tunnel open failed: {}", error))?
-                .into_stream();
-
-            let client_config = build_client_config(config.keep_alive_interval, profile);
-            match connect_stream_handle(client_config, stream, handler, config.connect_timeout)
-                .await
-            {
-                Ok(session) => {
-                    app_handle
-                        .state::<ssh::SshAppState>()
-                        .remember_successful_profile(&target_host, target_port, profile);
-                    break session;
-                }
-                Err(error) if ssh_algorithms::should_retry_with_legacy(profile, &error) => {
-                    profile = ssh_algorithms::NegotiationProfile::LegacyRsaSha1;
-                }
-                Err(error) => return Err(format!("SFTP Connect Error: {}", error)),
-            }
+// TCP 仍存活时 SFTP 子系统也可能失效。仅淘汰本次使用的连接，
+// 其他任务所持的 Arc 继续有效，迟到的失败不能清掉已重建的连接。
+fn retire_failed_transport<T>(
+    cache: &SftpConnectionCache,
+    handle: &Arc<SftpConnectionHandle>,
+    result: &Result<T, String>,
+) {
+    let Err(error) = result else { return };
+    if !pipeline::retryable(error) {
+        return;
+    }
+    if let Ok(mut cached) = cache.try_lock() {
+        if cached
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
+            *cached = None;
         }
-    } else {
-        let target_host = config.host.clone();
-        let target_port = config.port;
-        let target_known_hosts_path = known_hosts_path.clone();
-
-        connect_with_profile_retry(
-            app_handle,
-            &target_host,
-            target_port,
-            config.keep_alive_interval,
-            |client_config, _profile| {
-                let connect_host = target_host.clone();
-                let handler = DummyHandler {
-                    app_handle: app_handle.clone(),
-                    session_id: transfer_prompt_id.clone(),
-                    host: target_host.clone(),
-                    port: target_port,
-                    known_hosts_path: target_known_hosts_path.clone(),
-                    pending_hostkey: pending_hostkey.clone(),
-                };
-                async move {
-                    connect_handle(
-                        client_config,
-                        (connect_host.as_str(), target_port),
-                        handler,
-                        config.connect_timeout,
-                    )
-                    .await
-                }
-            },
-        )
-        .await?
-    };
-
-    ssh::auth::authenticate_session(
-        &transfer_prompt_id,
-        &mut session,
-        config.username.clone(),
-        config.private_key_path.clone(),
-        config.password.clone(),
-        config.passphrase.clone(),
-    )
-    .await?;
-
-    let channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("Failed to open SSH channel: {}", e))?;
-
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| format!("Failed to request sftp subsystem: {}", e))?;
-
-    let sftp = SftpSession::new_with_config(channel.into_stream(), sftp_client_config())
-        .await
-        .map_err(|e| format!("Failed to init SFTP session: {}", e))?;
-    let session = Arc::new(session);
-    let jump_session = jump_session.map(Arc::new);
-    let keepalive = ssh::supervisor::spawn_keepalive_task(
-        transfer_prompt_id,
-        ssh_algorithms::effective_keepalive_interval(config.keep_alive_interval),
-        session.clone(),
-        jump_session.clone(),
-    );
-
-    Ok(TransferSftpSession {
-        sftp: Arc::new(sftp),
-        owned: Some(session),
-        jump_owned: jump_session,
-        keepalive,
-    })
+    }
 }
 
-async fn open_transfer_sftp_session(
-    state: &SftpAppState,
-    app_handle: &AppHandle,
-    sftp: Arc<SftpSession>,
-    reused_from_ssh: bool,
-    connection_config: SshConfig,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
+// 目录浏览保持低成本的 SSH 复用。文件传输懒加载独立 TCP 连接，
+// 避免大文件占满终端 SSH 发送队列；只在建连时持锁，传输本身可以并行。
+async fn transfer_connection(
+    app: &AppHandle,
+    runtime: &ManagedSftpRuntime,
+    cache: &SftpConnectionCache,
     session_id: &str,
-    req_id: &str,
-) -> Result<TransferSftpSession, String> {
-    if reused_from_ssh {
-        return open_dedicated_sftp_session(
-            app_handle,
-            state,
-            pending_hostkey,
-            session_id,
-            req_id,
-            connection_config,
-        )
-        .await;
+) -> Result<Arc<SftpConnectionHandle>, String> {
+    let base = &runtime.handle;
+    let Some(config) = base.transfer_config.as_ref() else {
+        return Ok(base.clone());
+    };
+    let mut cached = cache.lock().await;
+    if let Some(handle) = cached.as_ref() {
+        if handle.session.as_ref().is_some_and(|s| !s.is_closed())
+            && handle.jump_session.as_ref().is_none_or(|s| !s.is_closed())
+        {
+            return Ok(handle.clone());
+        }
     }
-
-    Ok(TransferSftpSession {
-        sftp,
-        owned: None,
-        jump_owned: None,
-        keepalive: None,
-    })
+    *cached = None;
+    // 仅持有已认证会话且没有可复用凭据时，保持原有共享通道能力。
+    if config.private_key_path.as_deref().is_none_or(str::is_empty)
+        && config.password.as_deref().is_none_or(str::is_empty)
+    {
+        connection_log::append(
+            session_id,
+            "sftp transport=shared reason=no_reusable_credentials",
+        );
+        return Ok(base.clone());
+    }
+    let verification_started = Arc::new(AtomicBool::new(false));
+    let handshake = connect_dedicated_sftp(
+        app,
+        runtime.pending_hostkeys.clone(),
+        session_id.to_string(),
+        config,
+        verification_started.clone(),
+    );
+    // 限制 SSH 认证及子系统初始化的整体等待，兼容拒绝第二条 TCP 连接的服务器。
+    let deadline = Duration::from_secs(
+        config
+            .connect_timeout
+            .unwrap_or(10)
+            .saturating_mul(2)
+            .saturating_add(60),
+    );
+    let connected = match tokio::time::timeout(deadline, handshake).await {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(error)) if verification_started.load(Ordering::Acquire) => return Err(error),
+        Err(_) if verification_started.load(Ordering::Acquire) => {
+            return Err("SFTP connection timed out".into())
+        }
+        _ => {
+            connection_log::append(
+                session_id,
+                "sftp transport=shared reason=dedicated_connection_unavailable",
+            );
+            return Ok(base.clone());
+        }
+    };
+    let connected = Arc::new(connected);
+    *cached = Some(connected.clone());
+    connection_log::append(session_id, "sftp transport=dedicated connected");
+    Ok(connected)
 }
 
 async fn open_raw_sftp_subsystem_for_client_session(
@@ -1608,9 +1490,6 @@ async fn open_raw_sftp_subsystem_for_client_session(
         .map_err(|e| format!("Failed to request shared sftp subsystem: {}", e))?;
 
     let raw = RawSftpSession::new_with_config(channel.into_stream(), sftp_client_config());
-    raw.init()
-        .await
-        .map_err(|e| format!("Failed to init shared raw SFTP session: {}", e))?;
     configure_raw_transfer_session(raw).await
 }
 
@@ -1637,9 +1516,6 @@ async fn open_raw_sftp_subsystem_for_shared_session(
         .map_err(|e| format!("Failed to request shared sftp subsystem: {}", e))?;
 
     let raw = RawSftpSession::new_with_config(channel.into_stream(), sftp_client_config());
-    raw.init()
-        .await
-        .map_err(|e| format!("Failed to init shared raw SFTP session: {}", e))?;
     configure_raw_transfer_session(raw).await
 }
 
@@ -1657,7 +1533,21 @@ pub(crate) async fn open_ai_query_session(
 async fn configure_raw_transfer_session(
     mut raw: RawSftpSession,
 ) -> Result<RawTransferSftpSession, String> {
-    let limits = raw.limits().await.ok();
+    let version = raw
+        .init()
+        .await
+        .map_err(|e| format!("SFTP init failed: {e}"))?;
+    let supports = |name: &str| version.extensions.get(name).is_some_and(|v| v == "1");
+    let fsync = supports("fsync@openssh.com");
+    let limits = if supports("limits@openssh.com") {
+        raw.limits().await.ok()
+    } else {
+        None
+    };
+    let max_write_len = limits
+        .as_ref()
+        .and_then(|limits| usize::try_from(limits.max_write_len).ok())
+        .filter(|length| *length > 0);
     let max_read_len = limits
         .as_ref()
         .and_then(|limits| usize::try_from(limits.max_read_len).ok())
@@ -1672,6 +1562,8 @@ async fn configure_raw_transfer_session(
 
     Ok(RawTransferSftpSession {
         raw,
+        fsync,
+        max_write_len,
         max_read_len,
         max_packet_len,
     })
@@ -1842,10 +1734,13 @@ async fn read_remote_size_with_retry(
     delay_ms: u64,
 ) -> Result<u64, String> {
     for _ in 0..retries {
-        if let Ok(stat) = sftp.metadata(path).await {
-            return Ok(stat.size.unwrap_or(0));
+        match sftp.metadata(path).await {
+            Ok(stat) => return stat.size.ok_or_else(|| "Stat Error: missing size".into()),
+            Err(error) if pipeline::retryable(&error.to_string()) => {
+                return Err(format!("Stat Error: {error}"));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(delay_ms)).await,
         }
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
     Err(format!("Stat Error: {}", path))
 }
@@ -1913,10 +1808,18 @@ async fn promote_local_download(
 }
 
 async fn read_remote_text(sftp: &SftpSession, path: &str) -> Option<String> {
-    let mut file = sftp.open(path).await.ok()?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents).await.ok()?;
-    Some(contents)
+    // /etc/passwd 和 /etc/group 仅用于显示名称，不能让异常文件无限占用内存。
+    const MAX_ACCOUNT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    let file = sftp.open(path).await.ok()?;
+    let mut contents = Vec::with_capacity(SFTP_FALLBACK_READ_SIZE);
+    file.take(MAX_ACCOUNT_FILE_BYTES + 1)
+        .read_to_end(&mut contents)
+        .await
+        .ok()?;
+    if contents.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(contents).ok()
 }
 
 fn ensure_inline_editor_file_size(path: &str, size: u64) -> Result<(), String> {
@@ -2098,94 +2001,6 @@ async fn read_remote_editable_bytes_sequential(
     Ok(contents)
 }
 
-async fn read_remote_editable_range(
-    sftp: Arc<SftpSession>,
-    path: String,
-    offset: u64,
-    length: usize,
-) -> Result<(u64, Vec<u8>), String> {
-    let mut file = sftp
-        .open(&path)
-        .await
-        .map_err(|error| format!("Open Error at offset {}: {}", offset, error))?;
-    file.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(|error| format!("Seek Error at offset {}: {}", offset, error))?;
-    let mut limited = file.take(length as u64);
-    let mut contents = Vec::with_capacity(length);
-    limited
-        .read_to_end(&mut contents)
-        .await
-        .map_err(|error| format!("Read Error at offset {}: {}", offset, error))?;
-    Ok((offset, contents))
-}
-
-async fn read_remote_editable_bytes_sized(
-    sftp: Arc<SftpSession>,
-    path: &str,
-    expected_size: u64,
-) -> Result<Vec<u8>, String> {
-    ensure_inline_editor_file_size(path, expected_size)?;
-    let expected_len = expected_size as usize;
-    if expected_len <= SFTP_TRANSFER_BUFFER_SIZE {
-        return read_remote_editable_bytes_sequential(&sftp, path, Some(expected_size), MAX_INLINE_EDITOR_FILE_BYTES).await;
-    }
-
-    let mut contents = vec![0; expected_len];
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut next_offset = 0usize;
-    let mut parallel_failed = false;
-
-    while next_offset < expected_len || !tasks.is_empty() {
-        while tasks.len() < INLINE_EDITOR_MAX_CONCURRENT_READS && next_offset < expected_len {
-            let length = (expected_len - next_offset).min(SFTP_TRANSFER_BUFFER_SIZE);
-            tasks.spawn(read_remote_editable_range(
-                sftp.clone(),
-                path.to_string(),
-                next_offset as u64,
-                length,
-            ));
-            next_offset += length;
-        }
-
-        let Some(result) = tasks.join_next().await else {
-            break;
-        };
-        match result {
-            Ok(Ok((offset, chunk))) => {
-                let start = offset as usize;
-                let end = start.saturating_add(chunk.len());
-                if chunk.is_empty() || end > contents.len() {
-                    parallel_failed = true;
-                    break;
-                }
-                contents[start..end].copy_from_slice(&chunk);
-                if chunk.len() != (contents.len() - start).min(SFTP_TRANSFER_BUFFER_SIZE) {
-                    parallel_failed = true;
-                    break;
-                }
-            }
-            Ok(Err(_)) | Err(_) => {
-                parallel_failed = true;
-                break;
-            }
-        }
-    }
-
-    if parallel_failed {
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        return read_remote_editable_bytes_sequential(&sftp, path, Some(expected_size), MAX_INLINE_EDITOR_FILE_BYTES).await;
-    }
-
-    match read_remote_editable_range(sftp.clone(), path.to_string(), expected_size, 1).await {
-        Ok((_, trailing)) if trailing.is_empty() => Ok(contents),
-        Ok(_) | Err(_) => {
-            read_remote_editable_bytes_sequential(&sftp, path, Some(expected_size), MAX_INLINE_EDITOR_FILE_BYTES).await
-        }
-    }
-}
-
 async fn read_remote_editable_text(sftp: &SftpSession, path: &str) -> Result<EditableText, String> {
     let bytes = read_remote_editable_bytes(sftp, path).await?;
     decode_editable_text(&bytes)
@@ -2251,38 +2066,41 @@ async fn read_next_directory_batch(
 }
 
 async fn verify_remote_bytes_with_retry(
+    io: &EditorIo,
     sftp: &SftpSession,
     path: &str,
     expected: &[u8],
     retries: usize,
     delay_ms: u64,
 ) -> Result<(), String> {
-    let mut last_observed_len = 0;
-
-    for _ in 0..retries {
-        match sftp.open(path).await {
-            Ok(mut file) => {
-                let mut observed = Vec::new();
-                match (&mut file).take(expected.len() as u64 + 1).read_to_end(&mut observed).await {
-                    Ok(_) => {
-                        last_observed_len = observed.len();
-                        if observed == expected {
-                            return Ok(());
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            Err(_) => {}
+    let mut reason = String::new();
+    for attempt in 0..retries {
+        if attempt > 0 {
+            transfer_step(
+                &io.cancel,
+                tokio::time::sleep(Duration::from_millis(delay_ms)),
+            )
+            .await?;
         }
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let size = expected.len() as u64;
+        match io.read(sftp, path, Some(size), size).await {
+            Ok(bytes) if bytes == expected => return Ok(()),
+            Ok(bytes) => {
+                reason = format!("observed length {}, expected length {size}", bytes.len())
+            }
+            Err(error) => {
+                // 只为短暂的内容不一致重试，网络超时不能再叠加多轮等待。
+                if io.cancel.load(Ordering::Relaxed)
+                    || error.contains("timed out")
+                    || error.contains("Timeout")
+                {
+                    return Err(error);
+                }
+                reason = error;
+            }
+        }
     }
-
-    Err(format!(
-        "Write verification failed after retry: observed length {}, expected length {}",
-        last_observed_len,
-        expected.len()
-    ))
+    Err(format!("Write verification failed after retry: {reason}"))
 }
 
 async fn load_passwd_map(sftp: &SftpSession) -> HashMap<u32, String> {
@@ -2329,11 +2147,7 @@ async fn load_group_map(sftp: &SftpSession) -> HashMap<u32, String> {
     map
 }
 
-async fn get_ug_maps(
-    state: &SftpAppState,
-    session_id: &str,
-    sftp: &SftpSession,
-) -> (HashMap<u32, String>, HashMap<u32, String>) {
+async fn get_ug_maps(state: &SftpAppState, session_id: &str, sftp: &SftpSession) -> UserGroupMaps {
     let cached = {
         let cache = state.ug_cache.lock().unwrap();
         cache.get(session_id).cloned()
@@ -2341,11 +2155,14 @@ async fn get_ug_maps(
     if let Some(c) = cached {
         return c;
     }
-    let p_map = load_passwd_map(sftp).await;
-    let g_map = load_group_map(sftp).await;
-    let mut cache = state.ug_cache.lock().unwrap();
-    cache.insert(session_id.to_string(), (p_map.clone(), g_map.clone()));
-    (p_map, g_map)
+    let (p_map, g_map) = tokio::join!(load_passwd_map(sftp), load_group_map(sftp));
+    let maps = (Arc::new(p_map), Arc::new(g_map));
+    state
+        .ug_cache
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), maps.clone());
+    maps
 }
 
 pub async fn sftp_ls_legacy(
@@ -2616,46 +2433,81 @@ pub async fn sftp_read_file(
     supervisor.read_sftp_file(session_id, path).await
 }
 
-pub async fn sftp_open_text_file_legacy(
-    state: &SftpAppState,
-    handle: &SftpConnectionHandle,
+pub async fn sftp_open_text_file_runtime(
+    request: EditorRequest,
+    runtime: ManagedSftpRuntime,
+    cancel: Arc<AtomicBool>,
     session_id: String,
     path: String,
 ) -> Result<SftpOpenTextFileResult, String> {
     ensure_editable_text_path(&path)?;
-    let sftp = get_sftp_session(handle);
-    let attrs = sftp
-        .metadata(&path)
-        .await
-        .map_err(|e| format!("Stat Error: {}", e))?;
-    ensure_inline_editor_file_size(&path, attrs.size.unwrap_or(0))?;
-    let original_bytes =
-        read_remote_editable_bytes_sized(sftp.clone(), &path, attrs.size.unwrap_or(0)).await?;
-    let decoded = decode_editable_text(&original_bytes)?;
-    let (passwd_map, group_map) = get_ug_maps(state, &session_id, &sftp).await;
-    let file_name = Path::new(&path)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(&path)
-        .to_string();
-
-    Ok(SftpOpenTextFileResult {
-        cas_token: build_text_cas_token(&original_bytes),
-        content: decoded.content,
-        file: file_entry_from_attrs(file_name, &attrs, &passwd_map, &group_map),
-        encoding: decoded.encoding.to_string(),
-        line_ending: decoded.line_ending.to_string(),
-    })
+    let start = std::time::Instant::now();
+    let (handle, io) = EditorIo::connect(request, &runtime, &session_id, 0, cancel).await?;
+    io.log(&session_id, "open_transport", start);
+    let sftp = &handle.sftp;
+    let result = io
+        .step(async {
+            // 同一路径的保存替换可能短暂移走原文件。只锁住读取快照所需的时间。
+            let snapshot = async {
+                let _guard = acquire_path_lock(&runtime.state, &session_id, &path).await;
+                let attrs = sftp
+                    .metadata(&path)
+                    .await
+                    .map_err(|e| format!("Stat Error: {e}"))?;
+                ensure_inline_editor_file_size(&path, attrs.size.unwrap_or(0))?;
+                let bytes = io
+                    .read(sftp, &path, attrs.size, MAX_INLINE_EDITOR_FILE_BYTES)
+                    .await?;
+                Ok::<_, String>((attrs, bytes))
+            };
+            let (snapshot, (passwd_map, group_map)) =
+                tokio::join!(snapshot, get_ug_maps(&runtime.state, &session_id, sftp));
+            let (attrs, original_bytes) = snapshot?;
+            io.log(&session_id, "read", start);
+            let decoded = decode_editable_text(&original_bytes)?;
+            let file_name = Path::new(&path)
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or(&path)
+                .to_string();
+            Ok(SftpOpenTextFileResult {
+                cas_token: build_text_cas_token(&original_bytes),
+                content: decoded.content,
+                file: file_entry_from_attrs(file_name, &attrs, &passwd_map, &group_map),
+                encoding: decoded.encoding.to_string(),
+                line_ending: decoded.line_ending.to_string(),
+            })
+        })
+        .await;
+    io.log(
+        &session_id,
+        if result.is_ok() {
+            "opened"
+        } else {
+            "open_failed"
+        },
+        start,
+    );
+    retire_failed_transport(&runtime.editor, &handle, &result);
+    result
 }
 
 #[tauri::command]
 pub async fn sftp_open_text_file(
     supervisor: tauri::State<'_, crate::session::supervisor::SessionSupervisor>,
-    _state: tauri::State<'_, SftpAppState>,
+    app: AppHandle,
+    req_id: Option<String>,
+    size_hint: Option<u64>,
     session_id: String,
     path: String,
 ) -> Result<SftpOpenTextFileResult, String> {
-    supervisor.open_sftp_text_file(session_id, path).await
+    supervisor
+        .open_sftp_text_file(
+            EditorRequest::new(app, req_id, size_hint)?,
+            session_id,
+            path,
+        )
+        .await
 }
 
 async fn write_text_file_internal(
@@ -2668,6 +2520,7 @@ async fn write_text_file_internal(
     expected_size: Option<u64>,
     expected_cas_token: Option<&str>,
     check_live: Option<&(dyn Fn() -> Result<(), String> + Send + Sync)>,
+    io: &EditorIo,
 ) -> Result<EncodedEditableText, String> {
     ensure_editable_text_path(&path)?;
 
@@ -2676,11 +2529,17 @@ async fn write_text_file_internal(
         return Err("Invalid filename or path".into());
     }
 
-    let _path_guard = acquire_path_lock(state, &session_id, trimmed).await;
+    let _path_guard = io
+        .step(async { Ok(acquire_path_lock(state, &session_id, trimmed).await) })
+        .await?;
     if let Some(check_live) = check_live {
         check_live()?;
     }
-    let max_bytes = if check_live.is_some() { AI_EDIT_MAX_BYTES } else { MAX_INLINE_EDITOR_FILE_BYTES };
+    let max_bytes = if check_live.is_some() {
+        AI_EDIT_MAX_BYTES
+    } else {
+        MAX_INLINE_EDITOR_FILE_BYTES
+    };
 
     let (parent_dir, base_name) = if let Some((dir, name)) = trimmed.rsplit_once('/') {
         if !dir.is_empty() {
@@ -2692,11 +2551,8 @@ async fn write_text_file_internal(
         ("".to_string(), trimmed.to_string())
     };
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp_name = format!(".{}.tmp.{}.{}", base_name, std::process::id(), ts);
+    let nonce = uuid::Uuid::new_v4().simple();
+    let temp_name = format!(".{base_name}.tmp.{nonce}");
     let temp_path = if parent_dir == "/" {
         format!("/{}", temp_name)
     } else if parent_dir.is_empty() {
@@ -2705,7 +2561,7 @@ async fn write_text_file_internal(
         format!("{}/{}", parent_dir, temp_name)
     };
 
-    let original_meta = remote_metadata_if_exists(&sftp, &path).await?;
+    let original_meta = io.step(remote_metadata_if_exists(&sftp, &path)).await?;
     let original_exists = original_meta.is_some();
     let original_permissions = original_meta.as_ref().and_then(|m| m.permissions);
 
@@ -2718,7 +2574,7 @@ async fn write_text_file_internal(
 
     let original_bytes = if let Some(meta) = original_meta.as_ref() {
         ensure_inline_editor_file_size(&path, meta.size.unwrap_or(0))?;
-        Some(read_remote_editable_bytes_sequential(&sftp, &path, meta.size, max_bytes).await?)
+        Some(io.read(&sftp, &path, meta.size, max_bytes).await?)
     } else {
         None
     };
@@ -2739,6 +2595,7 @@ async fn write_text_file_internal(
             .map(|text| text.line_ending)
             .unwrap_or("lf"),
     )?;
+    drop(original_text);
     ensure_inline_editor_file_size(&path, encoded.bytes.len() as u64)?;
 
     let mut already_saved = false;
@@ -2797,7 +2654,7 @@ async fn write_text_file_internal(
         }
     }
 
-    let backup_name = format!(".{}.bak.{}.{}", base_name, std::process::id(), ts);
+    let backup_name = format!(".{base_name}.bak.{nonce}");
     let backup_path = if parent_dir == "/" {
         format!("/{}", backup_name)
     } else if parent_dir.is_empty() {
@@ -2807,38 +2664,41 @@ async fn write_text_file_internal(
     };
 
     {
-        let mut file = if check_live.is_some() {
-            let mut attrs = FileAttributes::empty();
-            attrs.permissions = Some(0o600);
-            sftp.open_with_flags_and_attributes(&temp_path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attrs).await
-        } else {
-            sftp.create(&temp_path).await
-        }.map_err(|e| format!("Create/Open Error: {}", e))?;
-
-        if let Err(error) = file.write_all(&encoded.bytes).await {
+        // 写入期间临时文件仅允许当前用户访问，校验后再恢复原权限。
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(0o600);
+        let mut file = sftp
+            .open_with_flags_and_attributes(
+                &temp_path,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                attrs,
+            )
+            .await
+            .map_err(|e| format!("Create/Open Error: {e}"))?;
+        let written = io
+            .step(async {
+                for chunk in encoded.bytes.chunks(SFTP_UPLOAD_BUFFER_SIZE) {
+                    file.write_all(chunk)
+                        .await
+                        .map_err(|e| format!("Write Error: {e}"))?;
+                }
+                transfer_io::finish_upload(&mut file)
+                    .await
+                    .map_err(|e| format!("Flush/close Error: {e}"))
+            })
+            .await;
+        if let Err(error) = written {
             drop(file);
             let _ = sftp.remove_file(&temp_path).await;
-            return Err(format!("Write Error: {}", error));
-        }
-
-        if let Err(error) = file.flush().await {
-            drop(file);
-            let _ = sftp.remove_file(&temp_path).await;
-            return Err(format!("Flush Error: {}", error));
-        }
-
-        if let Err(error) = file.shutdown().await {
-            drop(file);
-            let _ = sftp.remove_file(&temp_path).await;
-            return Err(format!("Shutdown Error: {}", error));
+            return Err(error);
         }
     }
 
     if let Err(error) =
-        verify_remote_bytes_with_retry(&sftp, temp_path.as_str(), &encoded.bytes, 5, 80).await
+        verify_remote_bytes_with_retry(io, &sftp, &temp_path, &encoded.bytes, 5, 80).await
     {
         let _ = sftp.remove_file(&temp_path).await;
-        return Err(format!("Temp verify Error: {}", error));
+        return Err(format!("Temp verify Error: {error}"));
     }
 
     if let Some(permissions) = original_permissions {
@@ -2863,7 +2723,15 @@ async fn write_text_file_internal(
     // Revalidate immediately before replacement. The initial CAS check can become stale while
     // the temporary file is being written if another client edits the same remote file.
     if original_exists {
-        let current_bytes = match read_remote_editable_bytes_sequential(&sftp, &path, original_meta.as_ref().and_then(|m| m.size), max_bytes).await {
+        let current_bytes = match io
+            .read(
+                &sftp,
+                &path,
+                original_meta.as_ref().and_then(|m| m.size),
+                max_bytes,
+            )
+            .await
+        {
             Ok(bytes) => bytes,
             Err(error) => {
                 let _ = sftp.remove_file(&temp_path).await;
@@ -2909,42 +2777,59 @@ async fn write_text_file_internal(
         }
     }
 
+    // 从第一次重命名开始不可取消，防止目录中只留下备份。
+    if io.cancel.load(Ordering::Relaxed) {
+        let _ = sftp.remove_file(&temp_path).await;
+        return Err("Transfer cancelled".into());
+    }
+    let committed = io.committed();
     if original_exists {
         if let Err(e) = sftp.rename(&path, &backup_path).await {
             let _ = sftp.remove_file(&temp_path).await;
-            if check_live.is_some() {
-                return Err(format!("Backup Error: {e}; possible recovery copy: {backup_path}"));
-            }
-            return Err(format!("Backup Error: {}", e));
+            return Err(format!(
+                "Backup Error: {e}; possible recovery copy: {backup_path}"
+            ));
         }
     }
 
     if let Err(e) = sftp.rename(&temp_path, &path).await {
-        if check_live.is_some() {
-            let _ = sftp.remove_file(&temp_path).await;
-            if sftp.rename(&backup_path, &path).await.is_err() {
-                return Err(format!("Promote Error: {e}; possible recovery copy: {backup_path}"));
-            }
-            return Err(format!("Promote Error: {e}"));
-        }
-        if original_exists {
-            let _ = sftp.rename(&backup_path, &path).await;
-        }
         let _ = sftp.remove_file(&temp_path).await;
-        return Err(format!("Promote Error: {}", e));
+        if original_exists && sftp.rename(&backup_path, &path).await.is_err() {
+            return Err(format!(
+                "Promote Error: {e}; possible recovery copy: {backup_path}"
+            ));
+        }
+        return Err(format!("Promote Error: {e}"));
     }
 
-    if let Err(e) = verify_remote_bytes_with_retry(&sftp, &path, &encoded.bytes, 6, 100).await {
+    if let Err(e) =
+        verify_remote_bytes_with_retry(&committed, &sftp, &path, &encoded.bytes, 6, 100).await
+    {
+        invalidate_session_cache(state, &session_id);
         if check_live.is_some() {
-            return Err(format!("Final verify Error: {e}; recovery copy: {backup_path}"));
+            return Err(format!(
+                "Final verify Error: {e}; recovery copy: {backup_path}"
+            ));
         }
         if original_exists {
-            let _ = sftp.remove_file(&path).await;
-            let _ = sftp.rename(&backup_path, &path).await;
-        } else {
-            let _ = sftp.remove_file(&path).await;
+            // 回读失败也可能是网络中断或其他客户端刚写入。先保留待核对的版本，绝不直接删除。
+            if sftp.rename(&path, &temp_path).await.is_err() {
+                return Err(format!(
+                    "Final verify Error: {e}; recovery copy: {backup_path}"
+                ));
+            }
+            if sftp.rename(&backup_path, &path).await.is_err() {
+                // 恢复失败时尽量保住正常路径，仍将备份位置告知用户。
+                let _ = sftp.rename(&temp_path, &path).await;
+                return Err(format!(
+                    "Final verify Error: {e}; recovery copy: {backup_path}; check: {temp_path}"
+                ));
+            }
+            return Err(format!(
+                "Final verify Error: {e}; original restored, unverified copy: {temp_path}"
+            ));
         }
-        return Err(format!("Final verify Error: {}", e));
+        return Err(format!("Final verify Error: {e}; unverified copy: {path}"));
     }
 
     if original_exists {
@@ -2974,6 +2859,7 @@ pub async fn sftp_write_file_legacy(
         expected_size,
         None,
         None,
+        &EditorIo::default(),
     )
     .await
     .map(|_| ())
@@ -2994,45 +2880,67 @@ pub async fn sftp_write_file(
         .await
 }
 
-pub async fn sftp_save_text_file_legacy(
-    state: &SftpAppState,
-    handle: &SftpConnectionHandle,
+pub async fn sftp_save_text_file_runtime(
+    request: EditorRequest,
+    runtime: ManagedSftpRuntime,
+    cancel: Arc<AtomicBool>,
     session_id: String,
     path: String,
     content: String,
     expected_cas_token: String,
 ) -> Result<SftpSaveTextFileResult, String> {
-    let encoded = write_text_file_internal(
-        state,
-        get_sftp_session(handle),
-        session_id.clone(),
-        path.clone(),
-        content,
-        None,
-        None,
-        Some(expected_cas_token.as_str()),
-        None,
-    )
-    .await?;
+    ensure_editable_text_path(&path)?;
+    let start = std::time::Instant::now();
+    let (handle, io) =
+        EditorIo::connect(request, &runtime, &session_id, content.len(), cancel).await?;
+    io.log(&session_id, "save_transport", start);
+    let result = async {
+        let encoded = write_text_file_internal(
+            &runtime.state,
+            handle.sftp.clone(),
+            session_id.clone(),
+            path.clone(),
+            content,
+            None,
+            None,
+            Some(expected_cas_token.as_str()),
+            None,
+            &io,
+        )
+        .await?;
 
-    let sftp = get_sftp_session(handle);
-    let attrs = sftp
-        .metadata(&path)
-        .await
-        .map_err(|e| format!("Stat Error: {}", e))?;
-    let (passwd_map, group_map) = get_ug_maps(state, &session_id, &sftp).await;
-    let file_name = Path::new(&path)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(&path)
-        .to_string();
+        io.log(&session_id, "verified", start);
+        let sftp = &handle.sftp;
+        let attrs = sftp
+            .metadata(&path)
+            .await
+            .map_err(|e| format!("Stat Error: {}", e))?;
+        let (passwd_map, group_map) = get_ug_maps(&runtime.state, &session_id, sftp).await;
+        let file_name = Path::new(&path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or(&path)
+            .to_string();
 
-    Ok(SftpSaveTextFileResult {
-        cas_token: build_text_cas_token(&encoded.bytes),
-        file: file_entry_from_attrs(file_name, &attrs, &passwd_map, &group_map),
-        encoding: encoded.encoding.to_string(),
-        line_ending: encoded.line_ending.to_string(),
-    })
+        Ok(SftpSaveTextFileResult {
+            cas_token: build_text_cas_token(&encoded.bytes),
+            file: file_entry_from_attrs(file_name, &attrs, &passwd_map, &group_map),
+            encoding: encoded.encoding.to_string(),
+            line_ending: encoded.line_ending.to_string(),
+        })
+    }
+    .await;
+    io.log(
+        &session_id,
+        if result.is_ok() {
+            "saved"
+        } else {
+            "save_failed"
+        },
+        start,
+    );
+    retire_failed_transport(&runtime.editor, &handle, &result);
+    result
 }
 
 pub(crate) const AI_EDIT_MAX_BYTES: u64 = 16_384;
@@ -3049,21 +2957,41 @@ pub(crate) async fn save_ai_text_file(
     check_live()?;
     let sftp = crate::ssh::open_sftp_subsystem_for_session(slot).await?;
     check_live()?;
-    write_text_file_internal(state, Arc::new(sftp), target, path, content, None, None, Some(expected), Some(check_live))
-        .await.map(|_| ())
+    write_text_file_internal(
+        state,
+        Arc::new(sftp),
+        target,
+        path,
+        content,
+        None,
+        None,
+        Some(expected),
+        Some(check_live),
+        &EditorIo::default(),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[tauri::command]
 pub async fn sftp_save_text_file(
     supervisor: tauri::State<'_, crate::session::supervisor::SessionSupervisor>,
-    _state: tauri::State<'_, SftpAppState>,
+    app: AppHandle,
+    req_id: Option<String>,
+    size_hint: Option<u64>,
     session_id: String,
     path: String,
     content: String,
     expected_cas_token: String,
 ) -> Result<SftpSaveTextFileResult, String> {
     supervisor
-        .save_sftp_text_file(session_id, path, content, expected_cas_token)
+        .save_sftp_text_file(
+            EditorRequest::new(app, req_id, size_hint)?,
+            session_id,
+            path,
+            content,
+            expected_cas_token,
+        )
         .await
 }
 
@@ -3118,7 +3046,7 @@ async fn read_sftp_range(
     length: usize,
     cancel: Arc<AtomicBool>,
 ) -> Result<(u64, Vec<u8>), String> {
-    let mut data = Vec::with_capacity(length);
+    let mut data = Vec::new();
     while data.len() < length {
         if cancel.load(Ordering::Relaxed) {
             return Err("Transfer cancelled".to_string());
@@ -3134,37 +3062,74 @@ async fn read_sftp_range(
         if response.data.is_empty() {
             return Err(format!("Premature EOF at offset {}", read_offset));
         }
+        if response.data.len() > remaining {
+            return Err(format!("Oversized read at offset {read_offset}"));
+        }
+        // 完整响应可直接交给重排队列，仅短读时才拼接。
+        if data.is_empty() && response.data.len() == length {
+            return Ok((offset, response.data));
+        }
         data.extend_from_slice(&response.data);
     }
     Ok((offset, data))
 }
 
-async fn parallel_sftp_download(
-    window: &Window,
-    session_id: &str,
-    req_id: &str,
-    total_size: u64,
-    transfer: RawTransferSftpSession,
+enum DownloadTarget<'a> {
+    Editor(&'a mut Vec<u8>),
+    Local(&'a mut tokio::fs::File),
+    Drag {
+        sender: &'a crossbeam_channel::Sender<SftpStreamMessage>,
+        delivered: u64,
+        digest: Sha256,
+    },
+}
+
+impl<'a> DownloadTarget<'a> {
+    fn drag(sender: &'a crossbeam_channel::Sender<SftpStreamMessage>) -> Self {
+        Self::Drag {
+            sender,
+            delivered: 0,
+            digest: Sha256::new(),
+        }
+    }
+
+    async fn write(&mut self, chunk: Vec<u8>, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        match self {
+            Self::Editor(bytes) => {
+                bytes.extend_from_slice(&chunk);
+                Ok(())
+            }
+            Self::Local(file) => transfer_step(cancel, file.write_all(&chunk))
+                .await?
+                .map_err(|error| format!("Write Error: {error}")),
+            Self::Drag {
+                sender,
+                delivered,
+                digest,
+            } => {
+                // 只有 Windows 消费队列接受的数据才进入恢复校验，避免重复交付。
+                let mut next = digest.clone();
+                next.update(&chunk);
+                let len = chunk.len() as u64;
+                send_sftp_stream_message(sender, SftpStreamMessage::Data(chunk), cancel).await?;
+                *digest = next;
+                *delivered += len;
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn download_ranges(
+    raw: Arc<RawSftpSession>,
     remote_path: &str,
-    local: &mut tokio::fs::File,
+    total_size: u64,
+    read_size: usize,
+    read_window: usize,
+    target: &mut DownloadTarget<'_>,
     cancel: &Arc<AtomicBool>,
+    mut report: impl FnMut(u64, Duration, usize),
 ) -> Result<u64, String> {
-    let read_size = effective_transfer_size(
-        transfer.max_read_len,
-        transfer.max_packet_len,
-        SFTP_FALLBACK_READ_SIZE,
-    );
-    let read_window = effective_transfer_window(read_size);
-    connection_log::append(
-        session_id,
-        format!(
-            "sftp download mode=parallel read_window={} read_size={} max_packet_len={}",
-            read_window,
-            read_size,
-            transfer.max_packet_len.unwrap_or(0),
-        ),
-    );
-    let raw = Arc::new(transfer.raw);
     let opened = transfer_step(
         cancel,
         raw.open(remote_path, OpenFlags::READ, FileAttributes::empty()),
@@ -3172,6 +3137,7 @@ async fn parallel_sftp_download(
     .await?
     .map_err(|error| format!("Open Error: {}", error))?;
     let handle = opened.handle;
+    let mut window = AdaptiveWindow::new(read_window);
     let mut tasks = tokio::task::JoinSet::new();
     let mut pending = BTreeMap::<u64, Vec<u8>>::new();
     let mut next_request_offset = 0u64;
@@ -3182,7 +3148,7 @@ async fn parallel_sftp_download(
     let transfer_result = async {
         while next_write_offset < total_size {
             // A stalled early block must not let later completed blocks grow to file size.
-            while tasks.len() + pending.len() < read_window && next_request_offset < total_size {
+            while tasks.len() + pending.len() < window.limit && next_request_offset < total_size {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Transfer cancelled".to_string());
                 }
@@ -3193,48 +3159,44 @@ async fn parallel_sftp_download(
                 let task_handle = handle.clone();
                 let task_cancel = cancel.clone();
                 let offset = next_request_offset;
-                tasks.spawn(read_sftp_range(
-                    task_raw,
-                    task_handle,
-                    offset,
-                    length,
-                    task_cancel,
-                ));
+                tasks.spawn(async move {
+                    let started = std::time::Instant::now();
+                    let block =
+                        read_sftp_range(task_raw, task_handle, offset, length, task_cancel).await?;
+                    Ok::<_, String>((block, started.elapsed()))
+                });
                 next_request_offset += length as u64;
             }
 
-            let result = transfer_step(cancel, tasks.join_next())
+            let (result, latency) = transfer_step(cancel, tasks.join_next())
                 .await?
                 .ok_or_else(|| "Download pipeline stopped before EOF".to_string())?
                 .map_err(|error| format!("Download task failed: {}", error))??;
+            window.observe(latency);
             pending.insert(result.0, result.1);
 
             while let Some(chunk) = pending.remove(&next_write_offset) {
-                transfer_step(cancel, local.write_all(&chunk))
-                    .await?
-                    .map_err(|error| format!("Write Error: {}", error))?;
-                next_write_offset += chunk.len() as u64;
+                let length = chunk.len() as u64;
+                target.write(chunk, cancel).await?;
+                next_write_offset += length;
 
                 if should_emit_transfer_progress(
                     &last_emit,
                     next_write_offset.saturating_sub(last_emit_bytes),
                 ) {
-                    let _ = window.emit(
-                        "sftp-progress",
-                        ProgressPayload {
-                            session_id: session_id.to_string(),
-                            id: req_id.to_string(),
-                            direction: "download".to_string(),
-                            current: next_write_offset,
-                            total: total_size,
-                            percent: ((next_write_offset as f64 / total_size as f64) * 100.0) as u8,
-                            status: "transferring".to_string(),
-                            error: None,
-                        },
-                    );
+                    report(next_write_offset, latency, window.limit);
                     last_emit = std::time::Instant::now();
                     last_emit_bytes = next_write_offset;
                 }
+            }
+        }
+        if matches!(target, DownloadTarget::Editor(_)) {
+            // 编辑内容和保存校验都必须覆盖整份文件，不能把增长后的文件前缀当作完整快照。
+            match transfer_step(cancel, raw.read(handle.clone(), total_size, 1)).await? {
+                Err(SftpClientError::Status(status)) if status.status_code == StatusCode::Eof => {}
+                Ok(data) if data.data.is_empty() => {}
+                Ok(_) => return Err("File grew during editor read".into()),
+                Err(error) => return Err(format!("Editor EOF check failed: {error}")),
             }
         }
         Ok(next_write_offset)
@@ -3246,6 +3208,9 @@ async fn parallel_sftp_download(
         // Closing immediately after abort_all can race with tasks that have not observed
         // cancellation yet on high-latency links.
         tasks.shutdown().await;
+        // 关闭失败不能覆盖真正的读错误，也不能再次耗尽请求超时。
+        let _ = tokio::time::timeout(Duration::from_secs(2), raw.close(handle)).await;
+        return transfer_result;
     }
     let close_result = if cancel.load(Ordering::Relaxed) {
         // Data tasks are drained above; a dead peer must not hold cancellation for 30s.
@@ -3259,11 +3224,9 @@ async fn parallel_sftp_download(
     transfer_result.and(close_result.map(|_| next_write_offset))
 }
 
-pub async fn sftp_download_file_legacy(
+pub async fn sftp_download_file_runtime(
     window: Window,
-    sftp: Arc<SftpSession>,
-    client_session: Option<Arc<client::Handle<DummyHandler>>>,
-    shared_ssh_session: Option<crate::ssh::SharedSshSessionSlot>,
+    runtime: ManagedSftpRuntime,
     cancel: Arc<AtomicBool>,
     session_id: String,
     remote_path: String,
@@ -3292,15 +3255,9 @@ pub async fn sftp_download_file_legacy(
         );
     };
 
-    let total_size = transfer_step(&cancel, sftp.metadata(&remote_path))
-        .await?
-        .map_err(|error| {
-            let error = format!("Stat Error: {}", error);
-            emit_failed(0, 0, error.clone());
-            error
-        })?
-        .size
-        .unwrap_or(0);
+    let (handle, attrs) =
+        pipeline::initial_download(&window, &runtime, &session_id, &remote_path, &cancel).await?;
+    let total_size = attrs.size.ok_or("远程文件缺少大小信息，请刷新后重新下载")?;
 
     ensure_transfer_active(
         &window,
@@ -3322,24 +3279,16 @@ pub async fn sftp_download_file_legacy(
             error
         })?;
     let local_parent = local_target_path.parent().unwrap_or_else(|| Path::new(""));
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let local_temp_path = local_parent.join(format!(
-        ".{}.download.tmp.{}.{}",
-        local_file_name,
-        std::process::id(),
-        ts
-    ));
-    let local_backup_path = local_parent.join(format!(
-        ".{}.download.bak.{}.{}",
-        local_file_name,
-        std::process::id(),
-        ts
-    ));
+    let nonce = uuid::Uuid::new_v4().simple();
+    let local_temp_path = local_parent.join(format!(".{local_file_name}.download.tmp.{nonce}"));
+    let local_backup_path = local_parent.join(format!(".{local_file_name}.download.bak.{nonce}"));
 
-    let mut local = tokio::fs::File::create(&local_temp_path)
+    // 独占创建，避免覆盖已存在的文件或跟随符号链接。
+    let mut local = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&local_temp_path)
         .await
         .map_err(|e| {
             let err = format!("Create Error: {}", e);
@@ -3347,93 +3296,19 @@ pub async fn sftp_download_file_legacy(
             err
         })?;
 
-    let raw_transfer = transfer_step(
+    let started_at = std::time::Instant::now();
+    let result = pipeline::download_with_recovery(
+        &window,
+        &runtime,
+        &session_id,
+        &req_id,
+        &remote_path,
         &cancel,
-        open_raw_sftp_subsystem_for_transfer(client_session.as_ref(), shared_ssh_session.as_ref()),
+        handle,
+        attrs,
+        DownloadTarget::Local(&mut local),
     )
     .await;
-    let raw_transfer = match raw_transfer {
-        Ok(result) => result,
-        Err(error) => {
-            drop(local);
-            let _ = tokio::fs::remove_file(&local_temp_path).await;
-            emit_transfer_cancelled(&window, &session_id, &req_id, "download", 0, total_size);
-            return Err(error);
-        }
-    };
-
-    let _ = window.emit(
-        "sftp-progress",
-        ProgressPayload {
-            session_id: session_id.clone(),
-            id: req_id.clone(),
-            direction: "download".to_string(),
-            current: 0,
-            total: total_size,
-            percent: 0,
-            status: "transferring".to_string(),
-            error: None,
-        },
-    );
-
-    let started_at = std::time::Instant::now();
-    let result = match raw_transfer {
-        Ok(raw) if total_size > 0 => {
-            parallel_sftp_download(
-                &window,
-                &session_id,
-                &req_id,
-                total_size,
-                raw,
-                &remote_path,
-                &mut local,
-                &cancel,
-            )
-            .await
-        }
-        Ok(_) => {
-            connection_log::append(
-                &session_id,
-                "sftp download mode=sequential reason=empty_file",
-            );
-            match sftp.open(&remote_path).await {
-                Ok(remote) => {
-                    pipelined_sftp_download(
-                        &window,
-                        &session_id,
-                        &req_id,
-                        total_size,
-                        remote,
-                        &mut local,
-                        &cancel,
-                    )
-                    .await
-                }
-                Err(error) => Err(format!("Open Error: {}", error)),
-            }
-        }
-        Err(error) => {
-            connection_log::append(
-                &session_id,
-                format!("sftp download mode=sequential reason={}", error),
-            );
-            match sftp.open(&remote_path).await {
-                Ok(remote) => {
-                    pipelined_sftp_download(
-                        &window,
-                        &session_id,
-                        &req_id,
-                        total_size,
-                        remote,
-                        &mut local,
-                        &cancel,
-                    )
-                    .await
-                }
-                Err(error) => Err(format!("Open Error: {}", error)),
-            }
-        }
-    };
 
     match result {
         Ok(downloaded) => {
@@ -3577,156 +3452,6 @@ pub async fn sftp_download_file(
         .await
 }
 
-async fn pipelined_sftp_download<RemoteReader: tokio::io::AsyncRead + Unpin + Send + 'static>(
-    window: &Window,
-    session_id: &str,
-    req_id: &str,
-    total_size: u64,
-    mut remote: RemoteReader,
-    local: &mut tokio::fs::File,
-    cancel: &Arc<AtomicBool>,
-) -> Result<u64, String> {
-    use tokio::io::AsyncReadExt;
-    use tokio::io::AsyncWriteExt;
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(SFTP_TRANSFER_CHANNEL_SIZE);
-
-    let read_cancel = cancel.clone();
-    let read_session_id = session_id.to_string();
-    let read_req_id = req_id.to_string();
-    let read_window = window.clone();
-
-    let mut readers = tokio::task::JoinSet::new();
-    readers.spawn(async move {
-        let mut buffer = vec![0u8; SFTP_TRANSFER_BUFFER_SIZE];
-        loop {
-            if read_cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(Err("cancelled".into())).await;
-                return;
-            }
-            match remote.read(&mut buffer).await {
-                Ok(0) => return,
-                Ok(n) => {
-                    let chunk = buffer[..n].to_vec();
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        return;
-                    }
-                }
-                Err(e) => {
-                    let err = format!("Read Error: {}", e);
-                    let _ = read_window.emit(
-                        "sftp-progress",
-                        ProgressPayload {
-                            session_id: read_session_id.clone(),
-                            id: read_req_id,
-                            direction: "download".to_string(),
-                            current: 0,
-                            total: total_size,
-                            percent: 0,
-                            status: "failed".to_string(),
-                            error: Some(err.clone()),
-                        },
-                    );
-                    let _ = tx.send(Err(err)).await;
-                    return;
-                }
-            }
-        }
-    });
-
-    let emit_failed = |current: u64, total: u64, err: String| {
-        let _ = window.emit(
-            "sftp-progress",
-            ProgressPayload {
-                session_id: session_id.to_string(),
-                id: req_id.to_string(),
-                direction: "download".to_string(),
-                current,
-                total,
-                percent: if total > 0 {
-                    ((current as f64 / total as f64) * 100.0) as u8
-                } else {
-                    0
-                },
-                status: "failed".to_string(),
-                error: Some(err),
-            },
-        );
-    };
-
-    let mut downloaded: u64 = 0;
-    let mut last_emit = std::time::Instant::now();
-    let mut last_emit_bytes: u64 = 0;
-
-    while let Some(chunk_result) = transfer_step(cancel, rx.recv()).await? {
-        let chunk = chunk_result.map_err(|e| {
-            if e == "cancelled" {
-                "传输已取消".to_string()
-            } else {
-                e
-            }
-        })?;
-        let n = chunk.len();
-        transfer_step(cancel, local.write_all(&chunk))
-            .await?
-            .map_err(|e| {
-                let err = format!("Write Error: {}", e);
-                emit_failed(downloaded, total_size, err.clone());
-                err
-            })?;
-        downloaded += u64::try_from(n).map_err(|_| "Read size conversion error".to_string())?;
-
-        if should_emit_transfer_progress(&last_emit, downloaded.saturating_sub(last_emit_bytes)) {
-            let _ = window.emit(
-                "sftp-progress",
-                ProgressPayload {
-                    session_id: session_id.to_string(),
-                    id: req_id.to_string(),
-                    direction: "download".to_string(),
-                    current: downloaded,
-                    total: total_size,
-                    percent: if total_size > 0 {
-                        ((downloaded as f64 / total_size as f64) * 100.0) as u8
-                    } else {
-                        0
-                    },
-                    status: "transferring".to_string(),
-                    error: None,
-                },
-            );
-            last_emit = std::time::Instant::now();
-            last_emit_bytes = downloaded;
-        }
-    }
-
-    if let Some(Err(error)) = readers.join_next().await {
-        let error = format!("Download reader task failed: {}", error);
-        emit_failed(downloaded, total_size, error.clone());
-        return Err(error);
-    }
-    Ok(downloaded)
-}
-
-async fn discard_upload_temp<W: AsyncWrite + Unpin>(
-    mut remote: W,
-    sftp: &SftpSession,
-    temp_path: &str,
-    session_id: &str,
-) {
-    let cleanup = tokio::time::timeout(Duration::from_secs(2), async {
-        let _ = remote.shutdown().await;
-        drop(remote);
-        sftp.remove_file(temp_path).await
-    })
-    .await;
-    if !matches!(cleanup, Ok(Ok(_))) {
-        connection_log::append(
-            session_id,
-            "sftp upload temporary cleanup failed or timed out; original target untouched",
-        );
-    }
-}
-
 // Never hide a failed restore behind the original cancellation or network error.
 async fn restore_upload_target(
     sftp: &SftpSession,
@@ -3757,22 +3482,19 @@ async fn restore_upload_target(
     Ok(())
 }
 
-pub async fn sftp_upload_file_legacy(
+async fn upload_file(
     window: Window,
-    state: &SftpAppState,
-    sftp: Arc<SftpSession>,
-    shared_ssh_session: Option<crate::ssh::SharedSshSessionSlot>,
-    reused_from_ssh: bool,
-    connection_config: SshConfig,
-    pending_hostkey: crate::session::state::SharedHostkeyDecision,
+    runtime: &ManagedSftpRuntime,
+    connection: &SftpConnectionHandle,
+    started: std::time::Instant,
     cancel: Arc<AtomicBool>,
     session_id: String,
     local_path: String,
     remote_path: String,
     req_id: String,
 ) -> Result<(), String> {
-    ensure_transfer_active(&window, &cancel, &session_id, &req_id, "upload", 0, 0)?;
-    let started = std::time::Instant::now();
+    let state = &runtime.state;
+    let sftp = connection.sftp.clone();
     let preparing = |phase: &'static str| {
         connection_log::append(
             &session_id,
@@ -3782,31 +3504,6 @@ pub async fn sftp_upload_file_legacy(
             ),
         );
     };
-    preparing("open_transport");
-    let transfer_session = traced_transfer_step(&cancel, async {
-        // Like downloads, use a separate subsystem over the already authenticated SSH
-        // transport. Small files should not pay for a fresh TCP/KEX/authentication each time.
-        if let Some(shared_session) = shared_ssh_session.as_ref() {
-            match ssh::open_sftp_subsystem_for_session_traced(shared_session, &preparing).await {
-                Ok(sftp) => {
-                    connection_log::append(&session_id, "sftp upload transport=shared_ssh_subsystem");
-                    return Ok(TransferSftpSession {
-                        sftp: Arc::new(sftp), owned: None, jump_owned: None, keepalive: None,
-                    });
-                }
-                Err(_) => connection_log::append(&session_id, "sftp upload shared subsystem unavailable; using existing dedicated connection path"),
-            }
-        }
-        preparing("connect_dedicated");
-        open_transfer_sftp_session(
-            state, &window.app_handle(), sftp, reused_from_ssh, connection_config,
-            pending_hostkey, &session_id, &req_id,
-        ).await
-    }, &session_id, "open_transport").await??;
-    let sftp = transfer_session.sftp.clone();
-
-    ensure_transfer_active(&window, &cancel, &session_id, &req_id, "upload", 0, 0)?;
-
     let emit_failed = |current: u64, total: u64, err: String| {
         let _ = window.emit(
             "sftp-progress",
@@ -3887,11 +3584,8 @@ pub async fn sftp_upload_file_legacy(
         ("".to_string(), trimmed.to_string())
     };
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp_name = format!(".{}.upload.tmp.{}.{}", base_name, std::process::id(), ts);
+    let nonce = uuid::Uuid::new_v4().simple();
+    let temp_name = format!(".{base_name}.upload.tmp.{nonce}");
     let temp_path = if parent_dir == "/" {
         format!("/{}", temp_name)
     } else if parent_dir.is_empty() {
@@ -3901,19 +3595,21 @@ pub async fn sftp_upload_file_legacy(
     };
 
     preparing("stat_target");
-    let original_meta =
-        match transfer_step(&cancel, remote_metadata_if_exists(&sftp, &remote_path)).await? {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                emit_failed(0, total_size, error.clone());
-                return Err(error);
-            }
-        };
+    let original_meta = match connection
+        .monitor(&cancel, remote_metadata_if_exists(&sftp, &remote_path))
+        .await
+    {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            emit_failed(0, total_size, error.clone());
+            return Err(error);
+        }
+    };
     let had_original = original_meta.is_some();
     let original_permissions = original_meta.as_ref().and_then(|meta| meta.permissions);
     let local_permissions = local_permissions_from_metadata(&local_meta);
     let target_permissions = original_permissions.or(local_permissions);
-    let backup_name = format!(".{}.upload.bak.{}.{}", base_name, std::process::id(), ts);
+    let backup_name = format!(".{base_name}.upload.bak.{nonce}");
     let backup_path = if parent_dir == "/" {
         format!("/{}", backup_name)
     } else if parent_dir.is_empty() {
@@ -3933,20 +3629,38 @@ pub async fn sftp_upload_file_legacy(
     )?;
 
     preparing("create_temp");
-    let mut remote = match sftp.create(&temp_path).await {
-        Ok(file) => file,
-        Err(error) => {
-            let error = format!("Create Error: {}", error);
+    // 不允许截断已有同名文件。替换受限文件时，临时内容也不能使用更宽松的默认权限。
+    let mut attrs = FileAttributes::empty();
+    if target_permissions.is_some() {
+        attrs.permissions = Some(0o600);
+    }
+    let mut remote = UploadTarget::open(connection, &temp_path, attrs, total_size, &cancel)
+        .await
+        .map_err(|error| {
+            // 创建应答丢失时无法判定文件归属，绝不删除尚未确认由我们创建的路径。
+            if pipeline::retryable(&error) {
+                connection_log::append(
+                    &session_id,
+                    format!("sftp upload create unconfirmed temp_id={nonce}"),
+                );
+            }
             emit_failed(0, total_size, error.clone());
-            return Err(error);
-        }
+            error
+        })?;
+    let temp_id = nonce.to_string();
+    let cleanup_temp = || {
+        pipeline::discard_temp(
+            connection,
+            &runtime.handle,
+            &temp_path,
+            total_size,
+            &session_id,
+            &temp_id,
+        )
     };
     connection_log::append(
         &session_id,
-        format!(
-            "sftp upload mode=russh_file write_window={}",
-            SFTP_MAX_CONCURRENT_WRITES
-        ),
+        format!("sftp upload mode={} bytes={total_size}", remote.mode()),
     );
 
     let _ = window.emit(
@@ -3971,127 +3685,88 @@ pub async fn sftp_upload_file_legacy(
         ),
     );
     let data_started_at = std::time::Instant::now();
-    let result = pipelined_sftp_upload(
-        &window,
-        &session_id,
-        &req_id,
-        total_size,
-        local,
-        &mut remote,
-        &cancel,
-    )
-    .await;
-    let uploaded = match result {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = window.emit(
-                    "sftp-progress",
-                    ProgressPayload {
-                        session_id: session_id.clone(),
-                        id: req_id.clone(),
-                        direction: "upload".to_string(),
-                        current: 0,
-                        total: total_size,
-                        percent: 0,
-                        status: "cancelled".to_string(),
-                        error: Some("用户取消了上传".to_string()),
-                    },
-                );
+    let mut uploaded = 0;
+    let mut finalizing_started_at = data_started_at;
+    let mut last_emit = data_started_at;
+    let mut last_diagnostic = data_started_at;
+    let result = connection
+        .monitor(&cancel, async {
+            remote
+                .send(local, total_size, |progress| {
+                    uploaded = progress.confirmed;
+                    if last_diagnostic.elapsed() >= Duration::from_secs(5) {
+                        connection_log::append(
+                            &session_id,
+                            format!(
+                    "sftp upload read={} submitted={} confirmed={} pending={} ack_ms={} window={}",
+                    progress.read, progress.submitted, uploaded, progress.submitted - uploaded,
+                    progress.latency.as_millis(), progress.window),
+                        );
+                        last_diagnostic = std::time::Instant::now();
+                    }
+                    if uploaded < total_size && last_emit.elapsed() >= SFTP_PROGRESS_EMIT_INTERVAL {
+                        let _ = window.emit(
+                            "sftp-progress",
+                            ProgressPayload {
+                                session_id: session_id.clone(),
+                                id: req_id.clone(),
+                                direction: "upload".into(),
+                                current: uploaded,
+                                total: total_size,
+                                percent: ((uploaded as f64 / total_size.max(1) as f64) * 100.0)
+                                    as u8,
+                                status: "uploading".into(),
+                                error: None,
+                            },
+                        );
+                        last_emit = std::time::Instant::now();
+                    }
+                })
+                .await?;
+            if uploaded != total_size {
+                return Err(format!(
+                    "Upload size mismatch: expected {total_size}, confirmed {uploaded}"
+                ));
             }
-            discard_upload_temp(remote, &sftp, &temp_path, &session_id).await;
-            return Err(e);
-        }
-    };
-    if cancel.load(Ordering::Relaxed) {
-        emit_transfer_cancelled(
-            &window,
-            &session_id,
-            &req_id,
-            "upload",
-            uploaded,
-            total_size,
-        );
-        discard_upload_temp(remote, &sftp, &temp_path, &session_id).await;
-        return Err("Transfer cancelled".to_string());
-    }
-    if uploaded != total_size {
-        let _ = remote.shutdown().await;
-        drop(remote);
-        let _ = sftp.remove_file(&temp_path).await;
-        let err = format!(
-            "Upload size mismatch: expected {}, sent {}",
-            total_size, uploaded
-        );
-        emit_failed(uploaded, total_size, err.clone());
-        return Err(err);
-    }
-
-    match traced_transfer_step(&cancel, remote.shutdown(), &session_id, "drain_write_acks").await {
-        Err(error) => {
-            emit_transfer_cancelled(
-                &window,
+            // 所有数据已经获服务器确认。同步、关闭和校验归入收尾，不能继续显示过期速度。
+            finalizing_started_at = std::time::Instant::now();
+            let elapsed = finalizing_started_at.duration_since(data_started_at);
+            connection_log::append(
                 &session_id,
-                &req_id,
-                "upload",
-                uploaded,
-                total_size,
+                format!(
+            "sftp upload data bytes={uploaded} elapsed_ms={} rate_mib_s={:.2} ack_drained=true",
+            elapsed.as_millis(), uploaded as f64 / 1048576.0 / elapsed.as_secs_f64().max(0.000001)),
             );
-            discard_upload_temp(remote, &sftp, &temp_path, &session_id).await;
-            return Err(error);
-        }
-        Ok(Err(error)) => {
-            let error = format!("Shutdown Error: {}", error);
-            emit_failed(uploaded, total_size, error.clone());
-            discard_upload_temp(remote, &sftp, &temp_path, &session_id).await;
-            return Err(error);
-        }
-        Ok(Ok(())) => {}
-    }
+            let _ = window.emit(
+                "sftp-progress",
+                ProgressPayload {
+                    session_id: session_id.clone(),
+                    id: req_id.clone(),
+                    direction: "upload".to_string(),
+                    current: uploaded,
+                    total: total_size,
+                    percent: if total_size > 0 { 100 } else { 0 },
+                    status: "finalizing".to_string(),
+                    error: None,
+                },
+            );
+
+            traced_transfer_step(&cancel, remote.finish(), &session_id, "sync_close").await?
+        })
+        .await;
     drop(remote);
-
-    let elapsed = data_started_at.elapsed().as_secs_f64();
-    connection_log::append(
-        &session_id,
-        format!(
-            "sftp upload data bytes={} elapsed_ms={} rate_mib_s={:.2} write_window={} ack_drained=true",
-            uploaded,
-            data_started_at.elapsed().as_millis(),
-            if elapsed > 0.0 {
-                uploaded as f64 / 1024.0 / 1024.0 / elapsed
-            } else {
-                0.0
-            },
-            SFTP_MAX_CONCURRENT_WRITES,
-        ),
-    );
-
-    let finalizing_started_at = std::time::Instant::now();
-    let _ = window.emit(
-        "sftp-progress",
-        ProgressPayload {
-            session_id: session_id.clone(),
-            id: req_id.clone(),
-            direction: "upload".to_string(),
-            current: uploaded,
-            total: total_size,
-            percent: if total_size > 0 { 100 } else { 0 },
-            status: "finalizing".to_string(),
-            error: None,
-        },
-    );
-
-    let mut durable_remote = match sftp.open_with_flags(&temp_path, OpenFlags::WRITE).await {
-        Ok(file) => file,
-        Err(error) => {
-            let error = format!("Finalize Open Error: {}", error);
-            let _ = sftp.remove_file(&temp_path).await;
-            emit_failed(uploaded, total_size, error.clone());
-            return Err(error);
-        }
-    };
-    match traced_transfer_step(&cancel, durable_remote.flush(), &session_id, "remote_fsync").await {
-        Err(error) => {
+    if let Err(error) = result {
+        let cancelled = cancel.load(Ordering::Relaxed);
+        connection_log::append(
+            &session_id,
+            format!("sftp upload stopped confirmed={uploaded} cancelled={cancelled}"),
+        );
+        let error = if cleanup_temp().await {
+            error
+        } else {
+            format!("{error}，请检查可能残留的远程临时文件 {temp_path}")
+        };
+        if cancelled {
             emit_transfer_cancelled(
                 &window,
                 &session_id,
@@ -4100,91 +3775,40 @@ pub async fn sftp_upload_file_legacy(
                 uploaded,
                 total_size,
             );
-            discard_upload_temp(durable_remote, &sftp, &temp_path, &session_id).await;
-            return Err(error);
-        }
-        Ok(Err(error)) => {
-            let error = format!("Flush Error: {}", error);
+        } else {
             emit_failed(uploaded, total_size, error.clone());
-            discard_upload_temp(durable_remote, &sftp, &temp_path, &session_id).await;
-            return Err(error);
         }
-        Ok(Ok(())) => {}
-    }
-    let shutdown = match traced_transfer_step(
-        &cancel,
-        durable_remote.shutdown(),
-        &session_id,
-        "close_temp_file",
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            emit_transfer_cancelled(
-                &window,
-                &session_id,
-                &req_id,
-                "upload",
-                uploaded,
-                total_size,
-            );
-            discard_upload_temp(durable_remote, &sftp, &temp_path, &session_id).await;
-            return Err(error);
-        }
-    };
-    if let Err(error) = shutdown {
-        let error = format!("Shutdown Error: {}", error);
-        let _ = sftp.remove_file(&temp_path).await;
-        emit_failed(uploaded, total_size, error.clone());
         return Err(error);
     }
 
-    if cancel.load(Ordering::Relaxed) {
-        emit_transfer_cancelled(
-            &window,
-            &session_id,
-            &req_id,
-            "upload",
-            uploaded,
-            total_size,
-        );
-        discard_upload_temp(durable_remote, &sftp, &temp_path, &session_id).await;
-        return Err("Transfer cancelled".to_string());
-    }
-
-    let temp_size = match transfer_step(
-        &cancel,
-        read_remote_size_with_retry(&sftp, temp_path.as_str(), 8, 120),
-    )
-    .await
+    let temp_size = match connection
+        .monitor(
+            &cancel,
+            read_remote_size_with_retry(&sftp, temp_path.as_str(), 8, 120),
+        )
+        .await
     {
-        Ok(result) => result,
-        Err(error) => {
-            emit_transfer_cancelled(
-                &window,
-                &session_id,
-                &req_id,
-                "upload",
-                uploaded,
-                total_size,
-            );
-            discard_upload_temp(durable_remote, &sftp, &temp_path, &session_id).await;
-            return Err(error);
-        }
-    };
-    let temp_size = match temp_size {
         Ok(size) => size,
-        Err(e) => {
-            let _ = sftp.remove_file(&temp_path).await;
-            let err = format!("Temp verify Error: {}", e);
-            emit_failed(uploaded, total_size, err.clone());
-            return Err(err);
+        Err(error) => {
+            cleanup_temp().await;
+            if cancel.load(Ordering::Relaxed) {
+                emit_transfer_cancelled(
+                    &window,
+                    &session_id,
+                    &req_id,
+                    "upload",
+                    uploaded,
+                    total_size,
+                );
+            } else {
+                emit_failed(uploaded, total_size, error.clone());
+            }
+            return Err(error);
         }
     };
 
     if temp_size != total_size {
-        let _ = sftp.remove_file(&temp_path).await;
+        cleanup_temp().await;
         let err = format!(
             "Temp size mismatch: expected {}, observed {}",
             total_size, temp_size
@@ -4202,7 +3826,7 @@ pub async fn sftp_upload_file_legacy(
             uploaded,
             total_size,
         );
-        discard_upload_temp(durable_remote, &sftp, &temp_path, &session_id).await;
+        cleanup_temp().await;
         return Err("Transfer cancelled".to_string());
     }
 
@@ -4328,153 +3952,6 @@ pub async fn sftp_upload_file(
         .await
 }
 
-async fn pipelined_sftp_upload<
-    LocalReader: tokio::io::AsyncRead + Unpin + Send + 'static,
-    RemoteWriter: tokio::io::AsyncWrite + Unpin,
->(
-    window: &Window,
-    session_id: &str,
-    req_id: &str,
-    total_size: u64,
-    mut local: LocalReader,
-    remote: &mut RemoteWriter,
-    cancel: &Arc<AtomicBool>,
-) -> Result<u64, String> {
-    let (filled_tx, mut filled_rx) =
-        tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(SFTP_TRANSFER_CHANNEL_SIZE);
-    let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(SFTP_TRANSFER_CHANNEL_SIZE);
-    for _ in 0..SFTP_TRANSFER_CHANNEL_SIZE {
-        free_tx
-            .try_send(vec![0u8; SFTP_TRANSFER_BUFFER_SIZE])
-            .map_err(|_| "Upload buffer pool initialization failed".to_string())?;
-    }
-    let read_cancel = cancel.clone();
-    let read_session_id = session_id.to_string();
-
-    let mut readers = tokio::task::JoinSet::new();
-    readers.spawn(async move {
-        while let Some(mut buffer) = free_rx.recv().await {
-            if read_cancel.load(Ordering::Relaxed) {
-                let _ = filled_tx.send(Err("cancelled".into())).await;
-                return;
-            }
-            let read = match traced_transfer_step(
-                &read_cancel,
-                local.read(&mut buffer),
-                &read_session_id,
-                "read_local",
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    let _ = filled_tx.send(Err(error)).await;
-                    return;
-                }
-            };
-            match read {
-                Ok(0) => return,
-                Ok(n) => {
-                    buffer.truncate(n);
-                    if filled_tx.send(Ok(buffer)).await.is_err() {
-                        return;
-                    }
-                }
-                Err(e) => {
-                    let _ = filled_tx
-                        .send(Err(format!("Local Read Error: {}", e)))
-                        .await;
-                    return;
-                }
-            }
-        }
-    });
-
-    let mut uploaded: u64 = 0;
-    let mut last_emit = std::time::Instant::now();
-    let mut last_emit_bytes: u64 = 0;
-    let mut last_diagnostic = std::time::Instant::now();
-    let emit_failed = |current: u64, total: u64, err: String| {
-        let _ = window.emit(
-            "sftp-progress",
-            ProgressPayload {
-                session_id: session_id.to_string(),
-                id: req_id.to_string(),
-                direction: "upload".to_string(),
-                current,
-                total,
-                percent: if total > 0 {
-                    ((current as f64 / total as f64) * 100.0) as u8
-                } else {
-                    0
-                },
-                status: "failed".to_string(),
-                error: Some(err),
-            },
-        );
-    };
-
-    while let Some(chunk_result) =
-        traced_transfer_step(cancel, filled_rx.recv(), session_id, "wait_local_buffer").await?
-    {
-        let mut chunk = chunk_result.map_err(|error| {
-            if error != "cancelled" {
-                emit_failed(uploaded, total_size, error.clone());
-            }
-            error
-        })?;
-        let n = chunk.len();
-        traced_transfer_step(cancel, remote.write_all(&chunk), session_id, "remote_write")
-            .await?
-            .map_err(|e| {
-                let err = format!("Remote Write Error: {}", e);
-                emit_failed(uploaded, total_size, err.clone());
-                err
-            })?;
-        uploaded += u64::try_from(n).map_err(|_| "Read size conversion error".to_string())?;
-        if last_diagnostic.elapsed() >= Duration::from_secs(5) {
-            connection_log::append(
-                session_id,
-                format!("sftp upload progress current={uploaded} total={total_size}"),
-            );
-            last_diagnostic = std::time::Instant::now();
-        }
-        chunk.resize(SFTP_TRANSFER_BUFFER_SIZE, 0);
-        // The reader drops the free-buffer receiver after a normal EOF. Returning the
-        // final buffer can therefore fail even though every byte was written successfully.
-        let _ = transfer_step(cancel, free_tx.send(chunk)).await?;
-
-        if should_emit_transfer_progress(&last_emit, uploaded.saturating_sub(last_emit_bytes)) {
-            let _ = window.emit(
-                "sftp-progress",
-                ProgressPayload {
-                    session_id: session_id.to_string(),
-                    id: req_id.to_string(),
-                    direction: "upload".to_string(),
-                    current: uploaded,
-                    total: total_size,
-                    percent: if total_size > 0 {
-                        ((uploaded as f64 / total_size as f64) * 100.0) as u8
-                    } else {
-                        0
-                    },
-                    status: "uploading".to_string(),
-                    error: None,
-                },
-            );
-            last_emit = std::time::Instant::now();
-            last_emit_bytes = uploaded;
-        }
-    }
-
-    if let Some(Err(error)) = readers.join_next().await {
-        let error = format!("Upload reader task failed: {}", error);
-        emit_failed(uploaded, total_size, error.clone());
-        return Err(error);
-    }
-    Ok(uploaded)
-}
-
 #[tauri::command]
 pub async fn sftp_cancel_transfer(
     supervisor: tauri::State<'_, crate::session::supervisor::SessionSupervisor>,
@@ -4498,29 +3975,21 @@ struct ProgressPayload {
     error: Option<String>,
 }
 
-pub async fn sftp_disconnect_legacy(
-    state: &SftpAppState,
-    handle: Option<SftpConnectionHandle>,
-    session_id: String,
-) -> Result<(), String> {
-    if let Some(mut handle) = handle {
-        if let Some(keepalive) = handle.keepalive.take() {
-            keepalive.stop("SFTP connection disconnecting").await;
-        }
-        let _ = handle.sftp.close().await;
-        if let Some(session) = handle.session {
-            let _ = session
-                .disconnect(russh::Disconnect::ByApplication, "", "English")
-                .await;
-        }
-        if let Some(jump_session) = handle.jump_session {
-            let _ = jump_session
-                .disconnect(russh::Disconnect::ByApplication, "", "English")
-                .await;
-        }
+async fn close_sftp_handle(mut handle: SftpConnectionHandle) {
+    if let Some(keepalive) = handle.keepalive.take() {
+        keepalive.stop("SFTP connection disconnecting").await;
     }
-    cleanup_session_state(state, &session_id);
-    Ok(())
+    let _ = handle.sftp.close().await;
+    if let Some(session) = handle.session {
+        let _ = session
+            .disconnect(russh::Disconnect::ByApplication, "", "English")
+            .await;
+    }
+    if let Some(jump_session) = handle.jump_session {
+        let _ = jump_session
+            .disconnect(russh::Disconnect::ByApplication, "", "English")
+            .await;
+    }
 }
 
 #[tauri::command]

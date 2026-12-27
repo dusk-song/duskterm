@@ -1215,9 +1215,26 @@ const handleGlobalKeydown = (e) => {
 let unlistenHostkey = null;
 let unlistenSftpProgress = null;
 
+// 多会话同时建连时依次确认，每次只展示一个不可被其他握手覆盖的指纹。
+const hostkeyQueue = [];
+let hostkeySubmitting = false;
+const nextHostkeyPrompt = () => {
+  if (hostkeySubmitting || hostkeyPrompt.value.visible || !hostkeyQueue.length) return;
+  hostkeyPrompt.value = hostkeyQueue.shift();
+};
+
+const finishSftpPrompt = (id) => {
+  const index = hostkeyQueue.findIndex(item => item.sessionId === id);
+  if (index >= 0) hostkeyQueue.splice(index, 1);
+  if (hostkeyPrompt.value.sessionId === id) {
+    hostkeyPrompt.value.visible = false;
+    nextTick(nextHostkeyPrompt);
+  }
+};
+
 const showHostkeyPrompt = (payload) => {
-  if (!payload || !payload.sessionId) return;
-  hostkeyPrompt.value = {
+  if (!payload?.sessionId) return;
+  hostkeyQueue.push({
     visible: true,
     title: payload.warning ? '⚠️ 主机指纹不匹配' : '首次连接主机指纹确认',
     host: payload.host || '',
@@ -1227,7 +1244,8 @@ const showHostkeyPrompt = (payload) => {
     warning: payload.warning || '',
     confirmCommand: payload.confirmCommand || 'confirm_hostkey',
     sessionId: payload.sessionId,
-  };
+  });
+  nextHostkeyPrompt();
 };
 
 let handledMouseBindingButton = null;
@@ -1261,25 +1279,24 @@ const suppressHandledMouseBinding = (event) => {
   }, 0);
 };
 
-const onHostkeyAccept = async () => {
+const respondToHostkey = async (accept) => {
+  if (hostkeySubmitting) return;
   const p = hostkeyPrompt.value;
-  hostkeyPrompt.value.visible = false;
+  hostkeySubmitting = true;
+  p.visible = false;
   try {
-    await invokeCommand(p.confirmCommand, { sessionId: p.sessionId, accept: true });
-  } catch (e) {
-    toast.error(`确认失败: ${e}`);
+    await invokeCommand(p.confirmCommand, { sessionId: p.sessionId, accept });
+  } catch (error) {
+    toast.error('确认失败: ' + error);
+  } finally {
+    hostkeySubmitting = false;
+    await nextTick();
+    nextHostkeyPrompt();
   }
 };
 
-const onHostkeyReject = async () => {
-  const p = hostkeyPrompt.value;
-  hostkeyPrompt.value.visible = false;
-  try {
-    await invokeCommand(p.confirmCommand, { sessionId: p.sessionId, accept: false });
-  } catch (e) {
-    toast.error(`确认失败: ${e}`);
-  }
-};
+const onHostkeyAccept = () => respondToHostkey(true);
+const onHostkeyReject = () => respondToHostkey(false);
 
 const refreshMainUiSettings = (event) => {
   const previewSettings = event?.detail?.settings;
@@ -1318,10 +1335,12 @@ onMounted(async () => {
   }
   const unlistenSshHostkey = await listenEvent('ssh-hostkey-request', showHostkeyPrompt);
   const unlistenSftpHostkey = await listenEvent('sftp-hostkey-request', showHostkeyPrompt);
+  const unlistenSftpFinished = await listenEvent('sftp-hostkey-finished', finishSftpPrompt);
   unlistenSftpProgress = await listenEvent('sftp-progress', transferStore.applyProgress);
   unlistenHostkey = () => {
     unlistenSshHostkey?.();
     unlistenSftpHostkey?.();
+    unlistenSftpFinished?.();
   };
   scheduleInitialSessionLoad();
   void tunnelStore.refresh().catch(error => { console.error('Failed to load tunnel status:', error); });
@@ -1388,8 +1407,8 @@ useWindowInteraction({ onResize: measureWorkspace });
     <ConfirmDialog />
 
     <!-- Hostkey fingerprint confirmation (declarative, not imperative confirm) -->
-    <AlertDialog v-model:open="hostkeyPrompt.visible">
-      <AlertDialogContent :z-index="2400">
+    <AlertDialog :key="hostkeyPrompt.sessionId" :open="hostkeyPrompt.visible">
+      <AlertDialogContent :z-index="2400" @escape-key-down.prevent="onHostkeyReject">
         <AlertDialogHeader>
           <AlertDialogTitle>{{ hostkeyPrompt.title }}</AlertDialogTitle>
           <AlertDialogDescription>

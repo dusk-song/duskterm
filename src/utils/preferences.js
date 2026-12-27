@@ -35,6 +35,7 @@ const PREFERENCE_DEFINITIONS = {
     storageKey: 'terminal-theme-v1',
     defaults: {
       theme: 'duskWarm',
+      scrollback: 50000, // 新终端保留的历史行数
       rightClickBehavior: 'smart-copy',
       sessionPresentation: 'current'
     }

@@ -84,6 +84,7 @@ pub enum SessionMessage {
         respond_to: oneshot::Sender<Result<String, String>>,
     },
     OpenSftpTextFile {
+        request: crate::sftp::EditorRequest,
         path: String,
         respond_to: oneshot::Sender<Result<SftpOpenTextFileResult, String>>,
     },
@@ -95,6 +96,7 @@ pub enum SessionMessage {
         respond_to: oneshot::Sender<Result<(), String>>,
     },
     SaveSftpTextFile {
+        request: crate::sftp::EditorRequest,
         path: String,
         content: String,
         expected_cas_token: String,

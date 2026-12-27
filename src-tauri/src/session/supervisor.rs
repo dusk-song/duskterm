@@ -24,7 +24,7 @@ use super::{
 pub struct SessionSupervisor {
     actors: Mutex<HashMap<String, SessionActorHandle>>,
     pending_ssh_hostkeys: Mutex<HashMap<String, SharedHostkeyDecision>>,
-    pending_sftp_hostkeys: Mutex<HashMap<String, SharedHostkeyDecision>>,
+    pending_sftp_hostkeys: Mutex<HashMap<String, super::state::SftpHostkeys>>,
 }
 
 #[cfg(test)]
@@ -89,11 +89,11 @@ mod tests {
 
         {
             let pending = supervisor.sftp_hostkey_decision("session-1");
-            *pending.lock().unwrap() = Some(tx);
+            pending.lock().unwrap().insert("request".into(), tx);
         }
 
         let result = supervisor
-            .confirm_sftp_hostkey("session-1".to_string(), false)
+            .confirm_sftp_hostkey("session-1::sftp-key::request".to_string(), false)
             .await;
 
         assert!(result.is_ok());
@@ -240,8 +240,13 @@ impl SessionSupervisor {
         result
     }
 
-    fn sftp_hostkey_decision(&self, session_id: &str) -> SharedHostkeyDecision {
-        Self::hostkey_decision(&self.pending_sftp_hostkeys, session_id)
+    fn sftp_hostkey_decision(&self, session_id: &str) -> super::state::SftpHostkeys {
+        self.pending_sftp_hostkeys
+            .lock()
+            .unwrap()
+            .entry(session_id.to_owned())
+            .or_default()
+            .clone()
     }
 
     fn jump_parent_session_id(session_id: &str) -> Option<&str> {
@@ -705,7 +710,24 @@ impl SessionSupervisor {
         session_id: String,
         accept: bool,
     ) -> Result<(), String> {
-        Self::resolve_hostkey_for_session(&self.pending_sftp_hostkeys, &session_id, accept)
+        // 仅接受当前请求的完整标识。跳板机和目标机各有自己的确认 ID。
+        let (parent, token) = session_id
+            .rsplit_once("::sftp-key::")
+            .ok_or("Invalid SFTP host key request")?;
+        let pending = self
+            .pending_sftp_hostkeys
+            .lock()
+            .unwrap()
+            .get(parent)
+            .cloned()
+            .ok_or("SFTP session closed")?;
+        let tx = pending
+            .lock()
+            .unwrap()
+            .remove(token)
+            .ok_or("No pending host key confirmation")?;
+        tx.send(accept)
+            .map_err(|_| "SFTP confirmation expired".into())
     }
 
     pub async fn disconnect_sftp(&self, session_id: String) -> Result<(), String> {
@@ -800,15 +822,25 @@ impl SessionSupervisor {
 
     pub async fn open_sftp_text_file(
         &self,
+        request: crate::sftp::EditorRequest,
         session_id: String,
         path: String,
     ) -> Result<SftpOpenTextFileResult, String> {
         let actor = self.get_or_spawn_actor(&session_id);
+        let req_id = request.req_id.clone();
+        actor.transfers.register_editor(&req_id)?;
         let (respond_to, rx) = oneshot::channel();
         actor
             .sender
-            .send(SessionMessage::OpenSftpTextFile { path, respond_to })
-            .map_err(|_| "Failed to send SFTP text open request to session actor".to_string())?;
+            .send(SessionMessage::OpenSftpTextFile {
+                request,
+                path,
+                respond_to,
+            })
+            .map_err(|_| {
+                actor.transfers.cleanup(&req_id);
+                "Failed to send SFTP text open request to session actor".to_string()
+            })?;
 
         rx.await
             .map_err(|_| "Session actor dropped SFTP text open response".to_string())?
@@ -841,22 +873,29 @@ impl SessionSupervisor {
 
     pub async fn save_sftp_text_file(
         &self,
+        request: crate::sftp::EditorRequest,
         session_id: String,
         path: String,
         content: String,
         expected_cas_token: String,
     ) -> Result<SftpSaveTextFileResult, String> {
         let actor = self.get_or_spawn_actor(&session_id);
+        let req_id = request.req_id.clone();
+        actor.transfers.register_editor(&req_id)?;
         let (respond_to, rx) = oneshot::channel();
         actor
             .sender
             .send(SessionMessage::SaveSftpTextFile {
+                request,
                 path,
                 content,
                 expected_cas_token,
                 respond_to,
             })
-            .map_err(|_| "Failed to send SFTP text save request to session actor".to_string())?;
+            .map_err(|_| {
+                actor.transfers.cleanup(&req_id);
+                "Failed to send SFTP text save request to session actor".to_string()
+            })?;
 
         rx.await
             .map_err(|_| "Session actor dropped SFTP text save response".to_string())?

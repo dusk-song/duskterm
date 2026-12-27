@@ -1253,6 +1253,9 @@ const handleTerminalOutputParsed = () => {
     closeQuickHint();
     return;
   }
+  // 纯输出场景已经完成历史校验，无需逐批读取光标所在逻辑行或触发提示搜索。
+  if (!shellCompletionSyncPending && !currentInputBuffer.value && !inputLineAnchor
+    && !quickHintQuery && !quickHintVisible.value && !quickHintPending.value) return;
   syncInputBufferFromTerminal();
   reconcileInputAnchor();
   const echoed = readCurrentTerminalInput();
@@ -2685,7 +2688,8 @@ onMounted(async () => {
       customGlyphs: true,
       theme: getTerminalTheme(terminalThemeSettings.value.theme, isDark.value),
       allowProposedApi: true,
-      scrollback: 50000,
+      // 只在创建时应用，调低偏好不能截断其他已打开终端的历史。
+      scrollback: terminalThemeSettings.value.scrollback,
       cols: 120,
       rows: 40,
       // iGPU optimizations: skip transparency blending, skip bold-bright conversion
@@ -3012,6 +3016,10 @@ onMounted(async () => {
     if ((isLocalSession.value || !config.protocol || config.protocol.toLowerCase() === 'ssh') && isTauriRuntime()) {
       const detach = await attachTerminalOutput({
         sessionId: props.sessionId, invoke: invokeCommand, listen: listenEvent,
+        onError: (error) => {
+          if (!terminalDisposed) toast.error('终端输出暂时中断，请检查会话状态');
+          console.error('Terminal output failed:', error);
+        },
         consume: async (bytes) => {
           receiveData(bytes);
           await outputWriter?.idle();

@@ -39,7 +39,8 @@ function updateTelemetry(task, payload) {
   const total = Number(payload.total || 0);
   const stamp = nowMs();
 
-  if (['failed', 'skipped', 'waiting', 'negotiating', 'finalizing'].includes(payload.status)) {
+  if (['failed', 'skipped', 'waiting', 'negotiating', 'retrying', 'finalizing'].includes(payload.status)) {
+    task.lastProgressAt = null;
     task.rate = 0;
     task.etaSeconds = null;
     task.telemetrySamples = [{ at: stamp, bytes: current }];
@@ -48,12 +49,19 @@ function updateTelemetry(task, payload) {
 
   let samples = Array.isArray(task.telemetrySamples) ? [...task.telemetrySamples] : [];
   const lastSample = samples[samples.length - 1];
-  if (!lastSample || current < Number(lastSample.bytes || 0)) {
+  if (!lastSample || current < Number(lastSample.bytes || 0) || task.lastProgressAt == null) {
+    task.lastProgressAt = stamp;
+    task.rate = 0;
     samples = [{ at: stamp, bytes: current }];
   } else if (
     current !== Number(lastSample.bytes || 0)
     || stamp - Number(lastSample.at || 0) >= TELEMETRY_MIN_SAMPLE_MS
   ) {
+    if (current > lastSample.bytes) {
+      // 恢复时用整个停顿周期计算速度，避免把断线前的峰值带入新样本。
+      if (stamp - task.lastProgressAt >= 2000) task.rate = 0;
+      task.lastProgressAt = stamp;
+    }
     samples.push({ at: stamp, bytes: current });
   }
 
@@ -133,6 +141,7 @@ export const useTransfersStore = defineStore('transfers', () => {
       total: Number(task.total || 0),
       progress: Number(task.percent || 0),
       rate: Number(task.rate || 0),
+      lastProgressAt: task.lastProgressAt,
       etaSeconds: Number.isFinite(task.etaSeconds) ? Number(task.etaSeconds) : null,
       transferStartedAt: Number.isFinite(task.transferStartedAt) ? Number(task.transferStartedAt) : null,
       finalizingStartedAt: Number.isFinite(task.finalizingStartedAt) ? Number(task.finalizingStartedAt) : null,
@@ -197,6 +206,7 @@ export const useTransfersStore = defineStore('transfers', () => {
       rate: 0,
       etaSeconds: null,
       telemetrySamples: [],
+      lastProgressAt: null,
       transferStartedAt: null,
       finalizingStartedAt: null,
       transferElapsedMs: null,
@@ -337,7 +347,9 @@ export const useTransfersStore = defineStore('transfers', () => {
   function requestCancel(sessionId, requestId) {
     const task = findTask(sessionId, requestId);
     if (!task) return 'missing';
-    if (['waiting', 'retrying'].includes(task.status) && task.protocol === 'sftp') {
+    // 上传重试在前端等重连，下载重试由 Rust 执行，后者必须通知后端停止写入。
+    const localRetry = task.status === 'retrying' && task.direction === 'upload';
+    if ((task.status === 'waiting' || localRetry) && task.protocol === 'sftp') {
       task.status = 'cancelled';
       task.error = '已取消';
       task.rate = 0;

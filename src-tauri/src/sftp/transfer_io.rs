@@ -3,6 +3,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+// 限制单次写入或最终排空 ACK 的等待时间，慢速链路仍可持续传输大文件。
+const UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub(super) async fn finish_upload(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    bounded_upload_io(writer.flush(), "flush").await?;
+    bounded_upload_io(writer.shutdown(), "close").await
+}
+
+pub(super) async fn bounded_upload_io(
+    io: impl Future<Output = std::io::Result<()>>,
+    stage: &str,
+) -> std::io::Result<()> {
+    let limit = UPLOAD_IO_TIMEOUT;
+    tokio::time::timeout(limit, io).await.map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("SFTP {stage} timed out after {}s", limit.as_secs()),
+        )
+    })?
+}
+
 /// Interrupt only pre-commit/data I/O. File promotion and rollback must run to completion.
 /// The shared cancellation flag also serves native file-drag consumers, so keep that
 /// contract and poll it while an otherwise stalled I/O future is pending.

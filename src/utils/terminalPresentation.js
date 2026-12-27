@@ -13,3 +13,10 @@ export {
   TERMINAL_SESSION_PRESENTATIONS,
   resolveTerminalSessionPresentation
 };
+
+export const SCROLLBACK_OPTIONS = [2000, 10000, 25000, 50000];
+
+export function resolveScrollback(value) {
+  const lines = Number(value);
+  return SCROLLBACK_OPTIONS.includes(lines) ? lines : 50000;
+}
