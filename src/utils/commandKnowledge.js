@@ -32,26 +32,29 @@ function normalizeKnowledgeEntry(raw = {}, now = Date.now()) {
   const title = normalizeText(raw.title || raw.name);
   const command = normalizeText(raw.command || raw.pattern);
   const safetyLevel = SAFETY_LEVELS.has(raw.safetyLevel) ? raw.safetyLevel : 'normal';
-  const executionPolicy = EXECUTION_POLICIES.has(raw.executionPolicy)
-    ? raw.executionPolicy
-    : (safetyLevel === 'dangerous'
-      ? 'blockDirectExecute'
-      : safetyLevel === 'sensitive'
-        ? 'confirmBeforeExecute'
-        : 'insertOnly');
+  const ruleKind = raw.ruleKind || (raw.legacySource === 'sensitive-rule' ? 'regex' : undefined);
+  const executionPolicy = ruleKind || safetyLevel === 'dangerous' ? 'blockDirectExecute'
+    : EXECUTION_POLICIES.has(raw.executionPolicy) ? raw.executionPolicy
+      : safetyLevel === 'sensitive' ? 'confirmBeforeExecute' : 'insertOnly';
+  const tags = uniqueTags(raw.tags);
 
   return {
     id: normalizeText(raw.id) || createId(),
     title,
     command,
     trigger: normalizeFolded(raw.trigger || raw.shortcut || ''),
-    tags: uniqueTags(raw.tags),
+    tags,
+    // 旧库中首个标签承担分类作用。明确清空分类后不再回退。
+    category: normalizeText(raw.category ?? tags[0]),
+    ruleKind,
+    templateEnabled: raw.templateEnabled ?? undefined,
+    parameterDefaults: raw.parameterDefaults || {},
     description: normalizeText(raw.description || raw.note || ''),
     favorite: !!raw.favorite,
     safetyLevel,
     executionPolicy,
     usageCount: Math.max(0, Number(raw.usageCount || 0) || 0),
-    lastUsedAt: Number.isFinite(Number(raw.lastUsedAt)) ? Number(raw.lastUsedAt) : null,
+    lastUsedAt: raw.lastUsedAt != null && Number.isFinite(Number(raw.lastUsedAt)) ? Number(raw.lastUsedAt) : null,
     createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : now,
     updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : now,
     legacySource: raw.legacySource || undefined,
@@ -76,7 +79,7 @@ function buildCommandKnowledgeIndex(entries = []) {
   const triggerRecords = [];
   const searchRows = normalizedEntries.map((entry) => {
     entriesById.set(entry.id, entry);
-    if (entry.trigger) {
+    if (entry.trigger && !entry.ruleKind) {
       if (!triggerExactMap.has(entry.trigger)) {
         triggerExactMap.set(entry.trigger, []);
       }
@@ -89,7 +92,7 @@ function buildCommandKnowledgeIndex(entries = []) {
       titleText: normalizeFolded(entry.title),
       commandText: normalizeFolded(entry.command),
       triggerText: normalizeFolded(entry.trigger),
-      tagText: normalizeFolded(entry.tags.join(' ')),
+      tagText: normalizeFolded([entry.category, ...entry.tags].join(' ')),
       descriptionText: normalizeFolded(entry.description),
     };
   });
@@ -109,38 +112,36 @@ function buildCommandKnowledgeIndex(entries = []) {
   };
 }
 
-function searchKnowledgeEntries(index, rawQuery, limit = 200) {
-  const query = normalizeFolded(rawQuery);
-  const entries = index?.entries || [];
-  if (!query) {
-    return [...entries].sort((left, right) => {
-      const favorite = Number(!!right.favorite) - Number(!!left.favorite);
-      if (favorite) return favorite;
-      return Number(right.lastUsedAt || 0) - Number(left.lastUsedAt || 0);
-    }).slice(0, limit);
-  }
+const titleOrder = new Intl.Collator('zh-CN', { numeric: true });
 
+function searchKnowledgeEntries(index, rawQuery, limit = Infinity, options = {}) {
+  const query = normalizeFolded(rawQuery);
+  const terms = query.split(/\s+/);
+  const { view = 'all', category = null, rules = false } = options;
   const scored = [];
   for (const row of index?.searchRows || []) {
-    let score = 0;
-    if (row.triggerText === query) score = 10000;
-    else if (row.triggerText.startsWith(query)) score = 8000;
-    else if (row.titleText.includes(query)) score = 6000;
-    else if (row.tagText.includes(query)) score = 4500;
-    else if (row.commandText.includes(query) || row.descriptionText.includes(query)) score = 2500;
-    if (!score) continue;
-
     const entry = index.entriesById.get(row.id);
-    scored.push({ entry, score: score + entryBoost(entry) });
+    if (!!entry.ruleKind !== rules) continue;
+    if (category !== null && entry.category !== category) continue;
+    if ((view === 'favorites' && !entry.favorite) || (view === 'recent' && !entry.lastUsedAt)) continue;
+    let score = 0;
+    if (query) {
+      if (row.triggerText === query) score = 10000;
+      else if (row.titleText === query) score = 9000;
+      else if (row.triggerText.startsWith(query) || row.titleText.startsWith(query)) score = 8000;
+      else {
+        const fields = [row.titleText, row.triggerText, row.tagText, row.commandText, row.descriptionText];
+        if (!terms.every(term => fields.some(field => field.includes(term)))) continue;
+        score = terms.every(term => row.titleText.includes(term)) ? 6000 : 3000;
+      }
+      score += entryBoost(entry);
+    }
+    scored.push({ entry, score });
   }
-
-  scored.sort((left, right) =>
-    right.score - left.score ||
-    Number(right.entry.lastUsedAt || 0) - Number(left.entry.lastUsedAt || 0) ||
-    left.entry.title.localeCompare(right.entry.title)
-  );
-
-  return scored.slice(0, limit).map((item) => item.entry);
+  scored.sort((a, b) => b.score - a.score || (view === 'recent'
+    ? b.entry.lastUsedAt - a.entry.lastUsedAt
+    : titleOrder.compare(a.entry.title, b.entry.title)));
+  return scored.slice(0, limit).map(item => item.entry);
 }
 
 const lowerBoundTrigger = (records, query) => {
@@ -249,6 +250,7 @@ function deriveKnowledgeSensitiveRules(entries = []) {
     })
     .map((entry) => ({
       pattern: entry.command,
+      literal: entry.ruleKind === 'literal',
       severity: entry.safetyLevel === 'dangerous' ? 'critical' : 'warning',
     }));
 }

@@ -37,6 +37,9 @@ import {
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useTheme } from '@/composables/useTheme';
 import { useCommandHistoryStore } from '@/stores/commandHistory';
+import { canExecuteKnowledge, parameterNames, resolveTemplate } from '@/utils/knowledgeTemplate';
+import IconButton from '@/components/common/IconButton.vue';
+import { BookmarkPlus } from '@lucide/vue';
 import { useCommandKnowledgeStore } from '@/stores/commandKnowledge';
 import { useSecurityStore } from '@/stores/security';
 import { useSshStore } from '@/stores/ssh';
@@ -1432,7 +1435,8 @@ const canSelectQuickHint = () => quickHintVisible.value && !quickHintPending.val
 
 const collectQuickHintMatchesAsync = async (query, token) => {
   await Promise.all([
-    commandKnowledgeStore.loaded ? null : commandKnowledgeStore.loadEntries(),
+    // 损坏的知识库由用户在面板重试，避免每次键入都重新读盘并提示。
+    commandKnowledgeStore.loaded || commandKnowledgeStore.lastError ? null : commandKnowledgeStore.loadEntries(),
     commandHistoryStore.enabled && !commandHistoryStore.loaded ? commandHistoryStore.loadEntries() : null,
   ]);
   if (token !== quickHintSearchToken) return null;
@@ -1648,6 +1652,23 @@ const recordKnowledgeUsage = (id) => {
   });
 };
 
+function openKnowledge(detail) {
+  closeQuickHint();
+  window.dispatchEvent(new CustomEvent('app:knowledge-request', {
+    detail: { ...detail, sessionId: props.sessionId },
+  }));
+}
+function collectTerminalSelection() {
+  collectCommand(term?.getSelection() || currentInputBuffer.value);
+}
+
+function collectCommand(command) {
+  const text = String(command || '').trim();
+  if (!text) return toast.info('请先选中命令或输入命令');
+  if (!isRecordableCommandHistory(text)) return toast.warning('请选取不含凭据的单行命令');
+  openKnowledge({ command: text });
+}
+
 const applyQuickHintSelection = async () => {
   if (!canSelectQuickHint()) return false;
   const selected = quickHintItems.value[quickHintSelectedIndex.value];
@@ -1657,6 +1678,10 @@ const applyQuickHintSelection = async () => {
     return false;
   }
 
+  if (selected?._source === 'knowledge' && parameterNames(selected).length) {
+    openKnowledge({ entryId: selected.id });
+    return true;
+  }
   const sent = await replaceCurrentTerminalLine(command);
   if (!sent) return false;
   if (selected?._source === 'knowledge' && selected?.id) {
@@ -1805,7 +1830,8 @@ async function handleCopy() {
 }
 
 function handleTerminalContextMenu(event) {
-  if (terminalThemeSettings.value.rightClickBehavior !== 'smart-copy') return;
+  // Shift + 右键保留菜单入口，普通右键仍使用用户选择的智能复制。
+  if (event.shiftKey || terminalThemeSettings.value.rightClickBehavior !== 'smart-copy') return;
   const selection = term?.getSelection?.() || '';
   if (!selection) return;
 
@@ -2596,8 +2622,14 @@ function handleKnowledgeCommandEvent(event) {
   const detail = event?.detail;
   if (detail?.sessionId && detail.sessionId !== props.sessionId) return;
 
-  const command = typeof detail === 'string' ? detail : detail?.command;
-  if (typeof command !== 'string' || command.length === 0) return;
+  const command = detail?.command;
+  if (typeof command !== 'string' || !command || !commandKnowledgeStore.loaded) return;
+  // 面板确认或切换会话后，按当前条目再次核验，不允许旧事件执行已变更的命令。
+  const entry = commandKnowledgeStore.entries.find(item => item.id === detail.id);
+  if (!entry || entry.ruleKind || detail.sessionId !== props.sessionId) return;
+  const resolved = resolveTemplate(entry, detail.parameters);
+  if (!resolved.ready || resolved.command !== command) return;
+  if (detail.execute && (!canExecuteKnowledge(entry) || !detail.securityConfirmed)) return;
 
   if (detail?.execute) {
     void enqueueTerminalInput(() => executeKnowledgeCommand(detail, command));
@@ -3367,6 +3399,7 @@ onUnmounted(() => {
           <ContextMenuItem @select="handleMenuSelect('copy')">复制</ContextMenuItem>
           <ContextMenuItem @select="handleMenuSelect('paste')">粘贴</ContextMenuItem>
           <ContextMenuItem @select="handleMenuSelect('select-all')">全选</ContextMenuItem>
+          <ContextMenuItem v-if="!isSerialSession" @select="collectTerminalSelection">添加到知识库</ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuItem @select="handleMenuSelect('find')">查找</ContextMenuItem>
           <ContextMenuSeparator />
@@ -3597,7 +3630,11 @@ onUnmounted(() => {
         :class="{ active: quickHintFocused && index === quickHintSelectedIndex }" role="option"
         :aria-selected="quickHintFocused && index === quickHintSelectedIndex" :aria-disabled="quickHintPending" :data-index="index" @mousedown.prevent
         @click="handleQuickHintItemClick(index)">
-          <div v-if="item._source === 'history'" class="quick-hint-history-command">{{ item.command }}</div>
+          <div v-if="item._source === 'history'" class="flex min-w-0 items-center gap-2">
+            <div class="quick-hint-history-command min-w-0 flex-1">{{ item.command }}</div>
+            <IconButton :icon="BookmarkPlus" class="shrink-0" size="sm" aria-label="添加到知识库"
+              :action="event => { event.stopPropagation(); collectCommand(item.command); }" />
+          </div>
           <div v-else class="quick-hint-main">
             <div class="quick-hint-title">
               <span class="quick-hint-trigger">{{ item.trigger }}</span>

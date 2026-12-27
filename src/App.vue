@@ -143,6 +143,17 @@ onApp('app:toggle-tool-sftp', () => {
 });
 function toggleAiPanel() { activeToolPanel.value = activeToolPanel.value === 'ai' ? null : 'ai'; }
 onApp('app:toggle-tool-ai', toggleAiPanel);
+const knowledgeRequest = ref(null);
+onApp('app:knowledge-request', ({ detail }) => {
+  if (!detail?.sessionId || detail.sessionId !== focusedTerminalRuntimeId.value) return;
+  knowledgeRequest.value = detail;
+  showCommandKnowledgePanel.value = true;
+});
+function closeKnowledgePanel() {
+  showCommandKnowledgePanel.value = false;
+  knowledgeRequest.value = null;
+  window.dispatchEvent(new CustomEvent('terminal:focus', { detail: { sessionId: focusedTerminalRuntimeId.value } }));
+}
 onApp('app:toggle-tool-knowledge', () => {
   toggleCommandKnowledgePanel();
 });
@@ -268,12 +279,16 @@ const sftpPanelVisibility = createSessionBooleanState(false);
 let getActiveSftpWorkspaceId = () => '';
 const activeToolPanel = ref(null);
 const showAiPanel = computed(() => activeToolPanel.value === 'ai');
-const aiMaximized = ref(false);
+// AI 与知识库共用右侧工作区。切换工具时收起，避免新面板继承最大化状态。
+const toolMaximized = ref(false);
 const isAiMounted = createOpenedMountState(showAiPanel);
-watch(activeToolPanel, () => { aiMaximized.value = false; });
+watch(activeToolPanel, panel => {
+  toolMaximized.value = false;
+  if (panel !== 'knowledge') knowledgeRequest.value = null;
+});
 onApp('keydown', (event) => {
-  if (event.key === 'Escape' && aiMaximized.value && !isAnyModalOpen.value) {
-    aiMaximized.value = false; event.preventDefault(); event.stopPropagation();
+  if (!event.defaultPrevented && event.key === 'Escape' && toolMaximized.value && !isAnyModalOpen.value) {
+    toolMaximized.value = false; event.preventDefault(); event.stopPropagation();
   }
 });
 const transferPanelVisible = ref(false);
@@ -328,7 +343,7 @@ const notifyTerminalLayoutDragging = (dragging, options = {}) => {
 const notifyTerminalLayoutResize = () => {
   window.dispatchEvent(new CustomEvent('terminal-layout-resize'));
 };
-watch(aiMaximized, maximized => {
+watch(toolMaximized, maximized => {
   if (!maximized) nextTick(notifyTerminalLayoutResize);
 });
 
@@ -594,7 +609,7 @@ const resizeWorkspaceByKey = (axis, event) => {
 };
 
 const workspaceGridStyle = computed(() => {
-  if (aiMaximized.value) return { gridTemplateColumns: 'minmax(0, 1fr)', gridTemplateRows: 'minmax(0, 1fr)' };
+  if (toolMaximized.value) return { gridTemplateColumns: 'minmax(0, 1fr)', gridTemplateRows: 'minmax(0, 1fr)' };
   const widthState = getWorkspaceWidthState();
   const { hasLeft, hasRight } = widthState;
 
@@ -682,10 +697,9 @@ function toggleSftpPanel() {
 }
 
 function toggleCommandKnowledgePanel() {
-  showCommandKnowledgePanel.value = !showCommandKnowledgePanel.value;
-  if (showCommandKnowledgePanel.value) {
-    isSettingsVisible.value = false;
-  }
+  if (showCommandKnowledgePanel.value) return closeKnowledgePanel();
+  showCommandKnowledgePanel.value = true;
+  isSettingsVisible.value = false;
 }
 
 function buildActiveSessionDraft() {
@@ -923,6 +937,18 @@ const showActiveSftpPanel = computed(
 );
 const isSftpMounted = createOpenedMountState(showActiveSftpPanel);
 const isKnowledgeMounted = createOpenedMountState(showCommandKnowledgePanel);
+// 首个终端出现后在空闲时挂载快捷面板。用户提前打开时仍走原来的同步挂载入口。
+watch([focusedTerminalRuntimeId, isKnowledgeMounted], ([sessionId, mounted], _, onCleanup) => {
+  if (!sessionId || mounted) return;
+  const prepare = () => { isKnowledgeMounted.value = true; };
+  if (typeof requestIdleCallback === 'function') {
+    const id = requestIdleCallback(prepare, { timeout: 1200 });
+    onCleanup(() => cancelIdleCallback(id));
+  } else {
+    const id = setTimeout(prepare, 250);
+    onCleanup(() => clearTimeout(id));
+  }
+}, { immediate: true });
 watch(
   [showSessionPanel, showCommandKnowledgePanel, showActiveSftpPanel, showAiPanel],
   ([showLeft, showKnowledge, showSftp, showAi]) => {
@@ -1446,10 +1472,10 @@ useWindowInteraction({ onResize: measureWorkspace });
         </div>
       </Teleport>
       <div ref="workspaceRef" class="workspace-grid main-only"
-        :class="{ 'has-left-panels': hasWorkspaceLeftPanels, 'has-right-panel': hasWorkspaceRightPanel, 'ai-maximized': aiMaximized }"
+        :class="{ 'has-left-panels': hasWorkspaceLeftPanels, 'has-right-panel': hasWorkspaceRightPanel, 'tool-maximized': toolMaximized }"
         :style="workspaceGridStyle">
         <!-- Left: Session List (inline panel, not overlay) -->
-        <div v-if="hasWorkspaceLeftPanels" v-show="!aiMaximized" class="workspace-left-stack" :style="workspaceLeftStackStyle">
+        <div v-if="hasWorkspaceLeftPanels" v-show="!toolMaximized" class="workspace-left-stack" :style="workspaceLeftStackStyle">
           <TiledPanel class="workspace-panel workspace-panel-session" :dense="true" :padded="false">
             <SessionList :width="'100%'"
               @open-create="() => { showSessionModal(null); }" @open-edit="(s) => { openSavedSessionEditor(s); }"
@@ -1458,12 +1484,12 @@ useWindowInteraction({ onResize: measureWorkspace });
         </div>
 
         <!-- Column resize handle -->
-        <div v-if="hasWorkspaceLeftPanels && !aiMaximized" class="workspace-separator workspace-separator-vertical"
+        <div v-if="hasWorkspaceLeftPanels && !toolMaximized" class="workspace-separator workspace-separator-vertical"
           :class="{ 'is-dragging': draggingColumn === 'columns' }"
           role="separator" tabindex="0" aria-label="调整会话面板宽度" aria-orientation="vertical" :aria-valuenow="Math.round(leftColumnWidth)" @keydown="resizeWorkspaceByKey('columns', $event)"
           @mousedown="startWorkspaceResize('columns', $event)" />
 
-        <TiledPanel v-show="!aiMaximized" class="workspace-panel workspace-panel-main"
+        <TiledPanel v-show="!toolMaximized" class="workspace-panel workspace-panel-main"
           :class="{ 'is-empty': visibleSessions.length === 0 }"
           :dense="true" :padded="false" aria-label="主界面面板">
           <div class="main-panel-body">
@@ -1511,18 +1537,21 @@ useWindowInteraction({ onResize: measureWorkspace });
           </div>
         </TiledPanel>
 
-        <div v-if="hasWorkspaceRightPanel && !aiMaximized" class="workspace-separator workspace-separator-vertical"
+        <div v-if="hasWorkspaceRightPanel && !toolMaximized" class="workspace-separator workspace-separator-vertical"
           :class="{ 'is-dragging': draggingColumn === 'tool' }"
           role="separator" tabindex="0" aria-label="调整工具面板宽度" aria-orientation="vertical" :aria-valuenow="Math.round(toolPanelWidth)" @keydown="resizeWorkspaceByKey('tool', $event)"
           @mousedown="startWorkspaceResize('tool', $event)" />
 
         <TiledPanel v-show="hasWorkspaceRightPanel" class="workspace-panel workspace-panel-tool" :dense="true"
           :padded="false" :aria-label="showActiveSftpPanel ? 'SFTP 文件管理' : showAiPanel ? '智能助手' : '命令知识库'">
-            <AiPanel v-if="isAiMounted" v-show="showAiPanel" :visible="showAiPanel" :terminal-session-id="focusedTerminalRuntimeId" :maximized="aiMaximized" @maximize="aiMaximized = !aiMaximized" @close="activeToolPanel = null" />
+            <AiPanel v-if="isAiMounted" v-show="showAiPanel" :visible="showAiPanel" :terminal-session-id="focusedTerminalRuntimeId" :maximized="showAiPanel && toolMaximized" @maximize="toolMaximized = !toolMaximized" @close="activeToolPanel = null" />
             <FileManager v-if="isSftpMounted" v-show="showActiveSftpPanel"
               :sessionId="activeSftpWorkspaceId" :follow-session-id="focusedTerminalRuntimeId"
               :visible="showActiveSftpPanel" @close="showSftpPanel = false" />
-            <CommandKnowledgePanel v-if="isKnowledgeMounted" v-show="showCommandKnowledgePanel" @close="showCommandKnowledgePanel = false"
+            <CommandKnowledgePanel v-if="isKnowledgeMounted" v-show="showCommandKnowledgePanel"
+              :visible="showCommandKnowledgePanel" :maximized="showCommandKnowledgePanel && toolMaximized"
+              @maximize="toolMaximized = !toolMaximized" :session-id="focusedTerminalRuntimeId" :request="knowledgeRequest"
+              @handled="knowledgeRequest = null" @close="closeKnowledgePanel"
               @insert-command="(detail) => dispatchCommandKnowledgeToActiveTerminal('insert', detail)"
               @execute-command="(detail) => dispatchCommandKnowledgeToActiveTerminal('execute', detail)" />
         </TiledPanel>
@@ -1592,7 +1621,7 @@ useWindowInteraction({ onResize: measureWorkspace });
   padding: 16px;
 }
 
-.app-shell .workspace-grid.ai-maximized > .workspace-panel-tool { margin-top: 0; height: 100%; }
+.app-shell .workspace-grid.tool-maximized > .workspace-panel-tool { margin-top: 0; height: 100%; }
 .workspace-grid {
   flex: 1;
   display: grid;

@@ -14,6 +14,8 @@ use uuid::Uuid;
 use crate::tunnel::TunnelState;
 
 pub mod command_history;
+pub mod knowledge;
+pub(crate) use knowledge::command_requires_ai_approval;
 
 #[cfg(unix)]
 fn ensure_private_key_permissions(path: &PathBuf) -> Result<(), String> {
@@ -121,25 +123,6 @@ pub struct TunnelConfig {
     pub updated_at: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandKnowledgeEntry {
-    pub id: String,
-    pub title: String,
-    pub command: String,
-    pub trigger: Option<String>,
-    pub tags: Vec<String>,
-    pub description: Option<String>,
-    pub favorite: bool,
-    pub safety_level: String,
-    pub execution_policy: String,
-    pub usage_count: u64,
-    pub last_used_at: Option<u64>,
-    pub created_at: u64,
-    pub updated_at: u64,
-    pub legacy_source: Option<String>,
-}
-
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct StorageData {
     sessions: Vec<SessionConfig>,
@@ -150,21 +133,6 @@ struct SessionExportData {
     sessions: Vec<SessionConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tunnels: Vec<TunnelConfig>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CommandKnowledgeStorageData {
-    schema_version: u16,
-    entries: Vec<CommandKnowledgeEntry>,
-}
-
-impl Default for CommandKnowledgeStorageData {
-    fn default() -> Self {
-        Self {
-            schema_version: 1,
-            entries: Vec::new(),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -348,124 +316,6 @@ fn write_json_atomic(path: &std::path::Path, data: &impl Serialize) -> Result<()
     file.as_file().sync_all().map_err(|error| error.to_string())?;
     file.persist(path).map_err(|error| error.error.to_string())?;
     Ok(())
-}
-
-fn load_command_knowledge_storage_data(
-    state: &StorageState,
-) -> Result<CommandKnowledgeStorageData, String> {
-    let path = state.get_command_knowledge_path();
-    if !path.exists() {
-        return Ok(CommandKnowledgeStorageData::default());
-    }
-    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    Ok(serde_json::from_str(&content).unwrap_or_default())
-}
-
-pub(crate) fn command_requires_ai_approval(
-    state: &SharedStorageState,
-    command: &str,
-    require_knowledge_file: bool,
-) -> Result<bool, String> {
-    let content = {
-        let state = state.lock().map_err(|_| "命令知识库不可用")?;
-        match fs::read_to_string(state.get_command_knowledge_path()) {
-            Ok(content) => content,
-            Err(error) if !require_knowledge_file && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.to_string()),
-        }
-    };
-    knowledge_matches_sensitive_command(&content, command)
-}
-
-fn knowledge_matches_sensitive_command(content: &str, command: &str) -> Result<bool, String> {
-    let data: CommandKnowledgeStorageData =
-        serde_json::from_str(content).map_err(|e| e.to_string())?;
-    let rules: Vec<_> = data.entries.iter()
-        .filter(|entry| matches!(entry.safety_level.as_str(), "sensitive" | "dangerous"))
-        .map(|entry| entry.command.trim())
-        .filter(|pattern| !pattern.is_empty())
-        .collect();
-    if rules.is_empty() {
-        return Ok(false);
-    }
-    // An unsupported pattern must keep manual approval available.
-    let matcher = regex::RegexSetBuilder::new(rules)
-        .case_insensitive(true)
-        .size_limit(1 << 20)
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(matcher.is_match(command.trim()) || command.lines().any(|line| matcher.is_match(line.trim())))
-}
-
-fn save_command_knowledge_storage_data(
-    state: &StorageState,
-    data: &CommandKnowledgeStorageData,
-) -> Result<(), String> {
-    let path = state.get_command_knowledge_path();
-    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
-}
-
-fn normalize_command_knowledge_entry(
-    mut entry: CommandKnowledgeEntry,
-) -> Result<CommandKnowledgeEntry, String> {
-    entry.id = entry.id.trim().to_string();
-    if entry.id.is_empty() {
-        entry.id = Uuid::new_v4().to_string();
-    }
-
-    entry.title = entry.title.trim().to_string();
-    entry.command = entry.command.trim().to_string();
-    if entry.title.is_empty() {
-        return Err("Command knowledge title is required".to_string());
-    }
-    if entry.command.is_empty() {
-        return Err("Command knowledge command is required".to_string());
-    }
-
-    entry.trigger = normalize_optional_text(entry.trigger);
-    entry.description = normalize_optional_text(entry.description);
-    entry.legacy_source = normalize_optional_text(entry.legacy_source);
-    entry.tags = entry
-        .tags
-        .into_iter()
-        .filter_map(|tag| {
-            let trimmed = tag.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        })
-        .collect();
-
-    entry.safety_level = match entry.safety_level.trim() {
-        "sensitive" => "sensitive".to_string(),
-        "dangerous" => "dangerous".to_string(),
-        _ => "normal".to_string(),
-    };
-
-    entry.execution_policy = match entry.execution_policy.trim() {
-        "confirmBeforeExecute" => "confirmBeforeExecute".to_string(),
-        "blockDirectExecute" => "blockDirectExecute".to_string(),
-        _ => {
-            if entry.safety_level == "dangerous" {
-                "blockDirectExecute".to_string()
-            } else if entry.safety_level == "sensitive" {
-                "confirmBeforeExecute".to_string()
-            } else {
-                "insertOnly".to_string()
-            }
-        }
-    };
-
-    let timestamp = now_millis();
-    if entry.created_at == 0 {
-        entry.created_at = timestamp;
-    }
-    entry.updated_at = timestamp;
-
-    Ok(entry)
 }
 
 fn normalize_tunnel_config(
@@ -761,66 +611,6 @@ pub fn get_decrypted_session(
 }
 
 #[tauri::command]
-pub fn load_command_knowledge(
-    state: tauri::State<'_, SharedStorageState>,
-) -> Result<Vec<CommandKnowledgeEntry>, String> {
-    let state = state.lock().unwrap();
-    Ok(load_command_knowledge_storage_data(&state)?.entries)
-}
-
-#[tauri::command]
-pub fn save_command_knowledge_entry(
-    state: tauri::State<'_, SharedStorageState>,
-    entry: CommandKnowledgeEntry,
-) -> Result<CommandKnowledgeEntry, String> {
-    let state = state.lock().unwrap();
-    let normalized = normalize_command_knowledge_entry(entry)?;
-    let mut data = load_command_knowledge_storage_data(&state)?;
-
-    if let Some(index) = data
-        .entries
-        .iter()
-        .position(|item| item.id == normalized.id)
-    {
-        data.entries[index] = normalized.clone();
-    } else {
-        data.entries.push(normalized.clone());
-    }
-
-    save_command_knowledge_storage_data(&state, &data)?;
-    Ok(normalized)
-}
-
-#[tauri::command]
-pub fn delete_command_knowledge_entry(
-    state: tauri::State<'_, SharedStorageState>,
-    id: String,
-) -> Result<(), String> {
-    let state = state.lock().unwrap();
-    let mut data = load_command_knowledge_storage_data(&state)?;
-    data.entries.retain(|entry| entry.id != id);
-    save_command_knowledge_storage_data(&state, &data)
-}
-
-#[tauri::command]
-pub fn replace_command_knowledge_entries(
-    state: tauri::State<'_, SharedStorageState>,
-    entries: Vec<CommandKnowledgeEntry>,
-) -> Result<Vec<CommandKnowledgeEntry>, String> {
-    let state = state.lock().unwrap();
-    let normalized: Vec<CommandKnowledgeEntry> = entries
-        .into_iter()
-        .map(normalize_command_knowledge_entry)
-        .collect::<Result<Vec<_>, _>>()?;
-    let data = CommandKnowledgeStorageData {
-        schema_version: 1,
-        entries: normalized.clone(),
-    };
-    save_command_knowledge_storage_data(&state, &data)?;
-    Ok(normalized)
-}
-
-#[tauri::command]
 pub fn list_tunnel_configs(
     state: tauri::State<'_, SharedStorageState>,
     session_id: Option<String>,
@@ -1041,55 +831,6 @@ pub fn export_sessions_to(
     };
     write_json_atomic(&_validated, &export).map_err(|e| format!("导出失败: {}", e))?;
     Ok(())
-}
-
-#[tauri::command]
-pub fn export_command_knowledge_to(
-    state: tauri::State<'_, SharedStorageState>,
-    target_path: String,
-) -> Result<(), String> {
-    let state = state.lock().unwrap();
-    let data = load_command_knowledge_storage_data(&state)?;
-    let validated = validate_io_path(&target_path, false)?;
-    let json = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-    fs::write(&validated, json).map_err(|e| format!("导出命令知识库失败: {}", e))
-}
-
-#[tauri::command]
-pub fn import_command_knowledge_from(
-    state: tauri::State<'_, SharedStorageState>,
-    source_path: String,
-) -> Result<Vec<CommandKnowledgeEntry>, String> {
-    let state = state.lock().unwrap();
-    let validated = validate_io_path(&source_path, true)?;
-    let content =
-        fs::read_to_string(&validated).map_err(|e| format!("读取命令知识库失败: {}", e))?;
-    let imported: CommandKnowledgeStorageData = serde_json::from_str(&content)
-        .map_err(|_| "文件格式不正确，请选择有效的命令知识库导出文件".to_string())?;
-
-    let mut existing = load_command_knowledge_storage_data(&state)?;
-    let mut existing_ids: std::collections::HashSet<String> = existing
-        .entries
-        .iter()
-        .map(|entry| entry.id.clone())
-        .collect();
-    let mut added = Vec::new();
-
-    let entries = &mut existing.entries;
-    for entry in imported.entries {
-        if entry.id.trim().is_empty() || existing_ids.contains(&entry.id) {
-            continue;
-        }
-        let _safety_level = entry.safety_level.clone();
-        let _execution_policy = entry.execution_policy.clone();
-        let entry = normalize_command_knowledge_entry(entry)?;
-        existing_ids.insert(entry.id.clone());
-        added.push(entry.clone());
-        entries.push(entry);
-    }
-
-    save_command_knowledge_storage_data(&state, &existing)?;
-    Ok(added)
 }
 
 #[tauri::command]

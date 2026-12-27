@@ -37,6 +37,7 @@ function resolveBlacklistRules(blacklist) {
 
       return {
         pattern,
+        literal: rule.literal === true,
         severity: rule.severity === 'critical' ? 'critical' : 'warning'
       };
     })
@@ -66,6 +67,8 @@ function compileRuleRegex(pattern) {
 }
 
 function matchesRule(command, rule) {
+  // 文本规则按原文长度校验，避免正则转义膨胀后被截断或忽略。
+  if (rule.literal) return command.toLowerCase().includes(rule.pattern.toLowerCase());
   const regex = compileRuleRegex(rule.pattern);
   if (regex) {
     return regex.test(command);

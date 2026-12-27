@@ -1,4 +1,5 @@
 import { toast } from '@/composables/useToast';
+import { mergeImport, planImport } from '@/utils/knowledgeImport';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { invokeCommand } from '@/utils/ipc';
@@ -32,8 +33,27 @@ export const useCommandKnowledgeStore = defineStore('commandKnowledge', () => {
   const loading = ref(false);
   const lastError = ref('');
 
+  // 仅空分类与自定义排列属于本机偏好，条目分类随 JSON 导出。
+  const categoryKey = 'command-knowledge-categories-v1';
+  const storedOrder = readLocalJson(categoryKey, []);
+  const categoryOrder = ref(Array.isArray(storedOrder) ? storedOrder.filter(name => typeof name === 'string' && name) : []);
+  const categories = computed(() => {
+    const names = entries.value.filter(e => !e.ruleKind && e.category).map(e => e.category);
+    return [...new Set([...categoryOrder.value, ...names.sort((a, b) => a.localeCompare(b, 'zh-CN'))])];
+  });
+  function setCategoryOrder(names) {
+    const order = [...new Set(names.filter(Boolean))];
+    localStorage.setItem(categoryKey, JSON.stringify(order));
+    categoryOrder.value = order;
+  }
+
   const index = computed(() => buildCommandKnowledgeIndex(entries.value));
-  const sensitiveRules = computed(() => deriveKnowledgeSensitiveRules(entries.value));
+  const sensitiveRules = computed(() => {
+    const rules = deriveKnowledgeSensitiveRules(entries.value);
+    // 文件读取失败时，对手动提交的命令保留确认步骤，避免空规则静默放行。
+    if (lastError.value && !rules.length) rules.push({ pattern: '.+', severity: 'warning' });
+    return rules;
+  });
   let loadPromise = null;
   let mutationQueue = Promise.resolve();
 
@@ -88,11 +108,13 @@ export const useCommandKnowledgeStore = defineStore('commandKnowledge', () => {
     loadPromise = (async () => {
       try {
         const data = await invokeCommand('load_command_knowledge');
-        setEntries(Array.isArray(data) ? data : []);
-        loaded.value = true;
+        if (!Array.isArray(data)) throw new Error('命令知识库格式错误');
+        setEntries(data);
         await migrateLegacyIfNeeded();
+        loaded.value = true;
         return entries.value;
       } catch (error) {
+        loaded.value = false;
         lastError.value = String(error || '');
         console.error('Load command knowledge failed:', error);
         toast.error('加载命令知识库失败');
@@ -105,66 +127,90 @@ export const useCommandKnowledgeStore = defineStore('commandKnowledge', () => {
     return loadPromise;
   }
 
-  async function saveEntryNow(entry) {
-    const normalized = normalizeKnowledgeEntry(entry);
-    const saved = await invokeCommand('save_command_knowledge_entry', { entry: normalized });
-    const next = [...entries.value];
-    const index = next.findIndex((item) => item.id === saved.id);
-    if (index >= 0) next[index] = saved;
-    else next.unshift(saved);
-    setEntries(next);
-    return saved;
+  async function ensureReady() {
+    await loadEntries();
+    if (!loaded.value) throw new Error(lastError.value || '知识库未就绪');
   }
 
   function saveEntry(entry) {
     return enqueueMutation(async () => {
-      await loadEntries();
-      return saveEntryNow(entry);
+      await ensureReady();
+      const live = entries.value.find(e => e.id === entry.id);
+      if (entry.id && !live) throw new Error('条目已被删除');
+      // 编辑期间可能已填入过命令，不用旧草稿覆盖统计。
+      const normalized = normalizeKnowledgeEntry(live
+        ? { ...entry, usageCount: live.usageCount, lastUsedAt: live.lastUsedAt } : entry);
+      const saved = normalizeKnowledgeEntry(await invokeCommand('save_command_knowledge_entry', { entry: normalized }));
+      if (live) entries.value.splice(entries.value.indexOf(live), 1, saved);
+      else entries.value.unshift(saved);
+      return saved;
     });
   }
 
   function deleteEntry(id) {
     return enqueueMutation(async () => {
-      await loadEntries();
+      await ensureReady();
       await invokeCommand('delete_command_knowledge_entry', { id });
-      setEntries(entries.value.filter((entry) => entry.id !== id));
+      entries.value = entries.value.filter(entry => entry.id !== id);
     });
   }
 
   function recordUsage(id) {
     return enqueueMutation(async () => {
-      await loadEntries();
-      const entry = entries.value.find((item) => item.id === id);
-      if (!entry) return null;
-      return saveEntryNow({
-        ...entry,
-        usageCount: Number(entry.usageCount || 0) + 1,
-        lastUsedAt: Date.now(),
-      });
+      await ensureReady();
+      const entry = entries.value.find(item => item.id === id);
+      if (!entry || entry.ruleKind) return;
+      const stats = await invokeCommand('record_command_knowledge_usage', { id, usageCount: entry.usageCount });
+      Object.assign(entry, stats);
     });
   }
 
-  function search(query, limit) {
-    return searchKnowledgeEntries(index.value, query, limit);
+  function changeEntries(ids, patch) {
+    const selected = new Set(ids);
+    return enqueueMutation(async () => {
+      await ensureReady();
+      const next = entries.value.flatMap(entry => {
+        if (!selected.has(entry.id)) return [entry];
+        return patch ? [{ ...entry, ...patch, updatedAt: Date.now() }] : [];
+      });
+      await persistAllNow(next);
+    });
+  }
+
+  function search(query, options) {
+    return searchKnowledgeEntries(index.value, query, Infinity, options);
   }
 
   function matchTriggers(query, limit) {
     return matchKnowledgeTriggers(index.value, query, limit);
   }
 
-  function exportTo(targetPath) {
+  function exportTo(targetPath, ids) {
     return enqueueMutation(async () => {
-      await loadEntries();
-      await invokeCommand('export_command_knowledge_to', { targetPath });
+      await ensureReady();
+      await invokeCommand('export_command_knowledge_to', { targetPath, ids });
     });
   }
 
-  function importFrom(sourcePath) {
+  async function previewImport(sourcePath) {
+    await ensureReady();
+    const file = await invokeCommand('preview_command_knowledge_import', { sourcePath });
+    return { ...planImport(entries.value, file.entries), invalid: file.invalid };
+  }
+
+  function applyImport(preview, strategy) {
     return enqueueMutation(async () => {
-      await loadEntries();
-      const imported = await invokeCommand('import_command_knowledge_from', { sourcePath });
-      await loadEntries({ force: true });
-      return imported || [];
+      await ensureReady();
+      await persistAllNow(mergeImport(entries.value, preview, strategy));
+    });
+  }
+
+  function restoreBackup() {
+    return enqueueMutation(async () => {
+      if (loadPromise) await loadPromise;
+      setEntries(await invokeCommand('restore_command_knowledge'));
+      loaded.value = true;
+      lastError.value = '';
     });
   }
 
@@ -182,6 +228,11 @@ export const useCommandKnowledgeStore = defineStore('commandKnowledge', () => {
     search,
     matchTriggers,
     exportTo,
-    importFrom,
+    previewImport,
+    applyImport,
+    changeEntries,
+    restoreBackup,
+    categories,
+    setCategoryOrder,
   };
 });
