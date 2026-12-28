@@ -10,6 +10,8 @@ use tauri::State;
 
 pub(super) const MAX_KEY: usize = 8_192;
 pub(super) const MAX_VALUE: usize = 65_536;
+// 普通键值、成员和比较快照沿用 Redis 默认的单个 bulk string 上限，不复用控制台输出上限。
+pub(super) const MAX_BULK_BYTES: usize = 512 * 1024 * 1024;
 const MAX_INFO_PREVIEW: usize = 128 * 1024;
 const SCAN: &str = include_str!("scan.lua");
 const DETAIL: &str = include_str!("detail.lua");
@@ -23,6 +25,11 @@ pub(super) struct Bytes {
 }
 
 impl Bytes {
+    fn full(value: Vec<u8>) -> Self {
+        let length = value.len();
+        Self::new(value, length)
+    }
+
     pub(super) fn new(value: Vec<u8>, length: usize) -> Self {
         Self {
             base64: STANDARD.encode(value),
@@ -57,7 +64,7 @@ pub struct KeyPage {
 
 type ScanReply = (String, Vec<(Vec<u8>, usize, String, String)>);
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterNode {
     id: String,
@@ -192,13 +199,26 @@ fn distributed_cursor(start: &str, stamp: u64) -> Result<(usize, &str), String> 
 }
 
 async fn scan_cluster(
+    runtime: &super::Runtime,
     connection: &mut ClusterConnection,
     start: &str,
     pattern: &str,
     kind: &str,
     count: usize,
 ) -> Result<ScanReply, String> {
-    let nodes = cluster_nodes(connection, false).await?;
+    // 同一轮扫描短暂复用拓扑。每页仍用 MYID 确认槽位实际指向的节点。
+    let nodes = {
+        let mut cache = runtime.scan_nodes.lock().await;
+        if start == "0"
+            || cache
+                .as_ref()
+                .is_none_or(|(time, _)| time.elapsed().as_secs() >= 3)
+        {
+            let nodes = cluster_nodes(connection, false).await?;
+            *cache = Some((std::time::Instant::now(), nodes));
+        }
+        cache.as_ref().unwrap().1.clone()
+    };
     let primaries: Vec<_> = nodes
         .iter()
         .filter_map(|node| Some((node, node.first_slot?)))
@@ -268,7 +288,16 @@ pub async fn redis_scan(
     if pattern.len() > 1024
         || !matches!(
             kind.as_str(),
-            "" | "string" | "hash" | "list" | "set" | "zset" | "stream" | "json" | "bitmap" | "timeseries" | "vectorset"
+            "" | "string"
+                | "hash"
+                | "list"
+                | "set"
+                | "zset"
+                | "stream"
+                | "json"
+                | "bitmap"
+                | "timeseries"
+                | "vectorset"
         )
     {
         return Err("键名筛选条件无效".into());
@@ -276,10 +305,10 @@ pub async fn redis_scan(
     let runtime = state.session(&id).await?;
     let (mut connection, primary) = runtime.connection_target(db, false).await?;
     let pattern = if pattern.is_empty() { "*" } else { &pattern };
-    let count = if bulk.unwrap_or(false) { 1024 } else { 256 };
+    let count = if bulk.unwrap_or(false) { 512 } else { 256 };
     let (next_cursor, keys) = match &mut connection {
         Connection::Cluster(cluster, _) => {
-            scan_cluster(cluster, &start, pattern, &kind, count).await?
+            scan_cluster(&runtime, cluster, &start, pattern, &kind, count).await?
         }
         Connection::Direct(direct) => {
             let stamp = primary.as_ref().map(scan_stamp);
@@ -318,6 +347,8 @@ pub async fn redis_scan(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detail {
+    // 仅整值读取的扩展类型保留大键确认。
+    guarded_bytes: Option<usize>,
     kind: String,
     ttl_ms: i64,
     size: usize,
@@ -333,7 +364,6 @@ struct Entry {
     value: Bytes,
     score: String,
     index: Option<u64>,
-    identity: String,
 }
 
 #[tauri::command]
@@ -343,49 +373,44 @@ pub async fn redis_detail(
     db: u32,
     key: String,
     start: String,
-    member_pattern: Option<String>,
     metadata_only: Option<bool>,
+    allow_large: Option<bool>,
 ) -> Result<Detail, String> {
     let key = bytes(&key, MAX_KEY)?;
     let start = cursor(&start)?;
-    let member_pattern = member_pattern.unwrap_or_default();
     let metadata_only = metadata_only.unwrap_or(false);
-    if member_pattern.len() > 1024 {
-        return Err("成员匹配模式超出上限".into());
-    }
     let runtime = state.session(&id).await?;
     let (mut connection, primary) = runtime.connection_target(db, false).await?;
-    type Row = (Vec<u8>, usize, Vec<u8>, usize, String, String);
+    type Row = (Vec<u8>, Vec<u8>, String);
     type DetailReply = (String, i64, usize, String, Vec<u8>, Vec<Row>);
     let (kind, ttl_ms, size, next_cursor, value, entries): DetailReply = Script::new(DETAIL)
         .key(key)
         .arg(start)
-        .arg(&member_pattern)
         .arg(u8::from(metadata_only))
+        .arg(u8::from(allow_large.unwrap_or(false)))
         .invoke_async(&mut connection)
         .await
         .map_err(redis_error)?;
     let indexed = kind == "list";
     let offset = start.parse::<u64>().unwrap_or_default();
+    let guarded = next_cursor == "large";
     Ok(Detail {
+        guarded_bytes: guarded.then_some(size),
         value: (!metadata_only && kind == "string").then(|| Bytes::new(value, size)),
         kind,
         ttl_ms,
-        size,
-        next_cursor,
+        size: if guarded { 0 } else { size },
+        next_cursor: if guarded { "0".into() } else { next_cursor },
         primary,
         entries: entries
             .into_iter()
             .enumerate()
-            .map(
-                |(position, (field, field_len, value, len, score, identity))| Entry {
-                    field: Bytes::new(field, field_len),
-                    value: Bytes::new(value, len),
-                    score,
-                    index: indexed.then_some(offset.saturating_add(position as u64)),
-                    identity,
-                },
-            )
+            .map(|(position, (field, value, score))| Entry {
+                field: Bytes::full(field),
+                value: Bytes::full(value),
+                score,
+                index: indexed.then_some(offset.saturating_add(position as u64)),
+            })
             .collect(),
     })
 }
@@ -463,14 +488,16 @@ pub async fn redis_mutate(
         || change
             .value
             .as_ref()
-            .is_some_and(|value| value.len() > MAX_VALUE)
+            .is_some_and(|value| value.len() > MAX_BULK_BYTES)
         || change.value_base64.is_some()
             && (change.value.is_some()
                 || change.kind != "string"
                 || !matches!(change.action.as_str(), "create" | "string"))
         || change.ttl_ms.is_some_and(|ttl| ttl > 31_536_000_000_000)
-        || matches!(change.action.as_str(), "string" | "update" | "remove" | "move")
-            && change.expected.is_none()
+        || matches!(
+            change.action.as_str(),
+            "string" | "update" | "remove" | "move"
+        ) && change.expected.is_none()
         || change.kind == "list"
             && matches!(change.action.as_str(), "update" | "remove")
             && change.index.is_none_or(|index| index > u64::from(u32::MAX))
@@ -484,12 +511,17 @@ pub async fn redis_mutate(
         return Err("Redis 修改参数无效或超出上限".into());
     }
     if change.action == "move" {
-        let adjacent = change.index.zip(change.move_to).is_some_and(|(index, target)| {
-            index <= u64::from(u32::MAX)
-                && target <= u64::from(u32::MAX)
-                && index.abs_diff(target) == 1
-                && change.expected_size.is_some_and(|len| index.max(target) < len)
-        });
+        let adjacent = change
+            .index
+            .zip(change.move_to)
+            .is_some_and(|(index, target)| {
+                index <= u64::from(u32::MAX)
+                    && target <= u64::from(u32::MAX)
+                    && index.abs_diff(target) == 1
+                    && change
+                        .expected_size
+                        .is_some_and(|len| index.max(target) < len)
+            });
         if change.kind != "list"
             || !adjacent
             || change.expected_neighbor.is_none()
@@ -516,23 +548,23 @@ pub async fn redis_mutate(
     let field = change
         .field
         .as_deref()
-        .map(|value| bytes(value, MAX_KEY))
+        .map(|value| bytes(value, MAX_BULK_BYTES))
         .transpose()?
         .unwrap_or_default();
     let expected = change
         .expected
         .as_deref()
-        .map(|value| bytes(value, MAX_VALUE))
+        .map(|value| bytes(value, MAX_BULK_BYTES))
         .transpose()?
         .unwrap_or_default();
     let value = match change.value_base64 {
-        Some(encoded) => bytes(&encoded, MAX_VALUE)?,
+        Some(encoded) => bytes(&encoded, MAX_BULK_BYTES)?,
         None => change.value.unwrap_or_default().into_bytes(),
     };
     let neighbor = change
         .expected_neighbor
         .as_deref()
-        .map(|value| bytes(value, MAX_VALUE))
+        .map(|value| bytes(value, MAX_BULK_BYTES))
         .transpose()?
         .unwrap_or_default();
     runtime
@@ -722,83 +754,151 @@ pub async fn redis_info(
     Ok(output.chars().take(32_768).collect())
 }
 
-async fn read_instance_info(connection: &mut Connection, section: &str) -> Result<String, String> {
+pub(super) async fn read_instance_info(
+    connection: &mut Connection,
+    section: &str,
+) -> Result<String, String> {
     let mut command = ::redis::cmd("INFO");
     if !section.is_empty() {
         command.arg(section);
     }
-    match connection {
-        Connection::Cluster(cluster, _) if section.is_empty() => {
-            // A stable shard avoids mixing primary/replica INFO snapshots between refreshes.
-            let route = SingleNodeRoutingInfo::SpecificNode(Route::with_slot(
-                Slot::new(0).expect("slot zero is valid"),
-                SlotAddr::Master,
-            ));
-            let output = cluster
-                .route_command(command, RoutingInfo::SingleNode(route))
-                .await
-                .map_err(redis_error)?;
-            String::from_redis_value(output).map_err(|_| "Redis INFO 响应无效".into())
-        }
-        _ => command.query_async(connection).await.map_err(redis_error),
-    }
+    let output = connection.single_node(command).await.map_err(redis_error)?;
+    String::from_redis_value(output).map_err(|_| "Redis INFO 响应无效".into())
 }
 
 pub(super) fn printable(value: Value) -> String {
-    match value {
-        Value::Nil => "(nil)".into(),
-        Value::BulkString(bytes) => String::from_utf8(bytes).unwrap_or_else(|error| {
-            let bytes = error.into_bytes();
-            format!(
-                "[{} 字节] Base64 {}",
-                bytes.len(),
-                STANDARD.encode(&bytes[..bytes.len().min(MAX_VALUE)])
-            )
-        }),
-        Value::SimpleString(text) => text,
-        Value::Int(number) => number.to_string(),
-        Value::Okay => "OK".into(),
-        _ => "此响应类型暂不可预览".into(),
+    use std::fmt::Write;
+    fn render(output: &mut String, value: &Value, depth: usize) {
+        if output.len() >= MAX_VALUE {
+            return;
+        }
+        if depth > 16 {
+            output.push('…');
+            return;
+        }
+        match value {
+            Value::Nil => output.push_str("(nil)"),
+            Value::Okay => output.push_str("OK"),
+            Value::BulkString(bytes) | Value::BigNumber(bytes) => {
+                let part = &bytes[..bytes.len().min(MAX_VALUE + 1)];
+                match std::str::from_utf8(part) {
+                    Ok(text) => output.push_str(text),
+                    Err(_) => {
+                        let _ = write!(
+                            output,
+                            "[{} 字节] Base64 {}",
+                            bytes.len(),
+                            STANDARD.encode(part)
+                        );
+                    }
+                }
+            }
+            Value::SimpleString(s) | Value::VerbatimString { text: s, .. } => {
+                output.push_str(&s[..s.floor_char_boundary(s.len().min(MAX_VALUE + 1))]);
+            }
+            Value::Array(items) | Value::Set(items) | Value::Push { data: items, .. } => {
+                if items.is_empty() {
+                    output.push_str("(empty array)");
+                }
+                for (i, item) in items.iter().enumerate() {
+                    if output.len() >= MAX_VALUE {
+                        break;
+                    }
+                    if i != 0 {
+                        output.push('\n');
+                        output.push_str(&"  ".repeat(depth));
+                    }
+                    let _ = write!(output, "{}) ", i + 1);
+                    render(output, item, depth + 1);
+                }
+            }
+            Value::Map(items) => {
+                if items.is_empty() {
+                    output.push_str("(empty map)");
+                }
+                for (key, value) in items {
+                    if output.len() >= MAX_VALUE {
+                        break;
+                    }
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    render(output, key, depth + 1);
+                    output.push_str(" => ");
+                    render(output, value, depth + 1);
+                }
+            }
+            Value::Attribute { data, .. } => render(output, data, depth + 1),
+            Value::Int(n) => output.push_str(&n.to_string()),
+            Value::Boolean(b) => output.push_str(&b.to_string()),
+            Value::Double(n) => output.push_str(&n.to_string()),
+            _ => output.push_str("(error)"),
+        }
     }
+    let mut output = String::new();
+    render(&mut output, &value, 0);
+    if output.len() >= MAX_VALUE {
+        output.truncate(output.floor_char_boundary(MAX_VALUE));
+        output.push_str("\n… 输出已截断");
+    }
+    output
 }
 
 #[tauri::command]
 pub async fn redis_preview_msgpack(data: String) -> Result<String, String> {
-    let data = bytes(&data, MAX_VALUE)?;
-    tokio::task::spawn_blocking(move || preview_msgpack(data))
+    // 限制不可信嵌套对象的解码开销，原始字节仍可完整查看。
+    let data = bytes(&data, 4 * 1024 * 1024)?;
+    tokio::task::spawn_blocking(move || super::msgpack::preview(&data))
         .await
         .map_err(|_| "MessagePack 预览任务已中断")?
 }
 
-fn preview_msgpack(data: Vec<u8>) -> Result<String, String> {
-    use serde::Deserialize;
-    use std::io::{self, Write};
+#[derive(Serialize)]
+pub struct SlowEntry {
+    id: i64,
+    timestamp: i64,
+    micros: i64,
+    command: String,
+    arguments: usize,
+}
 
-    struct Preview(Vec<u8>);
-    impl Write for Preview {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.0.len() + bytes.len() > 512 * 1024 {
-                return Err(io::Error::other("MessagePack preview exceeds 512 KiB"));
+#[tauri::command]
+pub async fn redis_slowlog(
+    state: State<'_, RedisState>,
+    id: String,
+    db: u32,
+) -> Result<Vec<SlowEntry>, String> {
+    let runtime = state.session(&id).await?;
+    let mut connection = runtime.connection(db, false).await?;
+    let mut cmd = ::redis::cmd("SLOWLOG");
+    cmd.arg("GET").arg(32);
+    let result = connection.single_node(cmd).await.map_err(redis_error)?;
+    let Value::Array(entries) = result else {
+        return Err("慢日志格式异常".into());
+    };
+    let mut rows = Vec::new();
+    for entry in entries {
+        let Value::Array(parts) = entry else { continue };
+        let [Value::Int(id), Value::Int(timestamp), Value::Int(micros), Value::Array(args), ..] =
+            parts.as_slice()
+        else {
+            continue;
+        };
+        // 参数可能包含业务数据或认证信息，只把命令名称及参数个数送往前端。
+        let command = match args.first() {
+            Some(Value::BulkString(b)) => {
+                String::from_utf8_lossy(&b[..b.len().min(64)]).into_owned()
             }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+            Some(Value::SimpleString(s)) => s.clone(),
+            _ => continue,
+        };
+        rows.push(SlowEntry {
+            id: *id,
+            timestamp: *timestamp,
+            micros: *micros,
+            command,
+            arguments: args.len().saturating_sub(1),
+        });
     }
-
-    let mut cursor = std::io::Cursor::new(data.as_slice());
-    let mut decoder = rmp_serde::Deserializer::new(&mut cursor);
-    decoder.set_max_depth(32);
-    let value = serde_json::Value::deserialize(&mut decoder)
-        .map_err(|_| "MessagePack 格式不匹配或包含暂不支持的类型")?;
-    if cursor.position() != data.len() as u64 {
-        return Err("MessagePack 数据包含多余字节".into());
-    }
-    let mut preview = Preview(Vec::new());
-    serde_json::to_writer_pretty(&mut preview, &value)
-        .map_err(|_| "MessagePack 格式化超出预览上限")?;
-    String::from_utf8(preview.0).map_err(|_| "无法生成 MessagePack 预览".into())
+    Ok(rows)
 }

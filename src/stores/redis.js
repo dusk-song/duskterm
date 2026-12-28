@@ -12,7 +12,7 @@ export const redisModeLabels = { standalone: '单机', sentinel: '哨兵', clust
 
 function writeTarget(config, db) {
   return JSON.stringify([config.id, config.host, config.port, config.redis?.mode ?? 'standalone',
-    config.redis?.sentinelService ?? '', config.redis?.sshSessionId ?? '', db]);
+    config.redis?.sentinelService ?? '', config.redis?.sshSessionId ?? '', config.redis?.nodeMappings ?? [], db]);
 }
 
 export const useRedisStore = defineStore('redis', () => {
@@ -71,12 +71,17 @@ export const useRedisStore = defineStore('redis', () => {
     });
     session.status = 'connecting';
     session.error = '';
+    session.errorCode = null;
     const pending = (async () => {
       try {
         if (reconnecting) await invokeCommand('redis_disconnect', { id });
         if (session.closing) return;
         const health = await invokeCommand('redis_connect', { id, profileId: session.config.id, endpoint: session.config });
-        if (session.closing) return;
+        if (session.closing) {
+          // IPC 可能乱序，连接请求晚于取消登记时再释放一次。
+          await invokeCommand('redis_disconnect', { id });
+          return;
+        }
         session.primary = health?.primary ?? null;
         session.capabilities = health?.capabilities ?? null;
         session.generation += 1;
@@ -93,6 +98,7 @@ export const useRedisStore = defineStore('redis', () => {
       } catch (error) {
         if (session.closing) return;
         session.error = redisErrorMessage(error);
+        session.errorCode = error?.code;
         session.status = 'disconnected';
         if (sessions[id] && (!automatic || !isRedisConnectionError(error, true))) {
           toast.error({ content: `${session.name} · ${session.error}`, key, duration: 4000 });
@@ -111,6 +117,7 @@ export const useRedisStore = defineStore('redis', () => {
     if (session?.status !== 'connected' || session.generation !== generation ||
       !isRedisConnectionError(cause, includeTimeout)) return;
     session.error = redisErrorMessage(cause);
+    session.errorCode = cause?.code;
     session.status = 'disconnected';
     toast.warning({ content: `${session.name} · ${session.error}`, key: `redis-connect:${id}`, duration: 4000 });
   }
@@ -146,7 +153,7 @@ export const useRedisStore = defineStore('redis', () => {
       const guard = guards.get(id);
       if (guard && !await guard()) return false;
       session.closing = true;
-      await connections.get(id);
+      // 先通知后端取消建连。迟到的响应由 connect 中的 closing 校验丢弃。
       await invokeCommand('redis_disconnect', { id });
       delete sessions[id];
       workspace.remove(id);
@@ -157,7 +164,7 @@ export const useRedisStore = defineStore('redis', () => {
       toast.error(`关闭 Redis 会话失败：${session.error}`);
       return false;
     } finally {
-      session.closing = false;
+      if (sessions[id]) session.closing = false;
       closing.delete(id);
     }
   }

@@ -6,19 +6,59 @@ use std::collections::HashSet;
 use tauri::State;
 
 const MAX_BATCH: usize = 50;
-const BATCH_ITEM: &str = r#"
-local kind = redis.call('TYPE', KEYS[1]).ok
-local aliases = {['ReJSON-RL'] = 'json', ['TSDB-TYPE'] = 'timeseries'}
-if (aliases[kind] or kind) ~= ARGV[1] then return 'conflict' end
-if ARGV[2] == 'delete' then
-    return redis.call('UNLINK', KEYS[1]) == 1 and 'ok' or 'conflict'
-end
-if tonumber(ARGV[3]) == 0 then
-    if redis.call('PTTL', KEYS[1]) == -1 then return 'ok' end
-    return redis.call('PERSIST', KEYS[1]) == 1 and 'ok' or 'conflict'
-end
-return redis.call('PEXPIRE', KEYS[1], ARGV[3]) == 1 and 'ok' or 'conflict'
-"#;
+const BATCH_ITEM: &str = include_str!("batch.lua");
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyStats {
+    key: String,
+    snapshot: String,
+    bytes: Option<u64>,
+}
+
+// 只做采样估计。批量确认和大键分析共用受限的逐键读取，集群按键路由。
+#[tauri::command]
+pub async fn redis_key_stats(
+    state: State<'_, RedisState>,
+    id: String,
+    db: u32,
+    keys: Vec<String>,
+    expected_primary: Option<Endpoint>,
+    memory: bool,
+) -> Result<Vec<KeyStats>, String> {
+    if keys.is_empty() || keys.len() > MAX_BATCH {
+        return Err("一次可检查 1–50 个键".into());
+    }
+    let runtime = state.session(&id).await?;
+    let (connection, primary) = runtime.connection_target(db, false).await?;
+    if primary != expected_primary {
+        return Err("哨兵主节点已变化，请刷新".into());
+    }
+    let script = Script::new(BATCH_ITEM);
+    let rows = stream::iter(keys.into_iter().map(|key| {
+        let mut connection = connection.clone();
+        let script = &script;
+        async move {
+            let raw = data::bytes(&key, data::MAX_KEY)?;
+            let (snapshot, bytes): (String, Option<u64>) = script
+                .key(raw)
+                .arg("")
+                .arg(if memory { "memory" } else { "inspect" })
+                .invoke_async(&mut connection)
+                .await
+                .map_err(super::redis_error)?;
+            Ok::<_, String>(KeyStats {
+                key,
+                snapshot,
+                bytes,
+            })
+        }
+    }))
+    .buffered(4)
+    .collect::<Vec<_>>()
+    .await;
+    rows.into_iter().collect()
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +71,7 @@ pub struct BatchChange {
 
 #[derive(Deserialize)]
 struct BatchTarget {
+    snapshot: String,
     key: String,
     kind: String,
 }
@@ -63,7 +104,9 @@ pub async fn redis_batch(
     let mut targets = Vec::with_capacity(change.targets.len());
     for target in change.targets {
         let key = data::bytes(&target.key, data::MAX_KEY)?;
-        if target.kind.is_empty()
+        if target.snapshot.is_empty()
+            || target.snapshot.len() > 128
+            || target.kind.is_empty()
             || target.kind == "none"
             || target.kind.len() > 64
             || !seen.insert(key.clone())
@@ -90,11 +133,12 @@ pub async fn redis_batch(
                         .arg(target.kind)
                         .arg(action)
                         .arg(ttl)
+                        .arg(target.snapshot)
                         .invoke_async(&mut connection)
                         .await;
                     let (status, message) = match result {
                         Ok(value) if value == "ok" => ("ok", None),
-                        Ok(_) => ("failed", Some("键已删除或类型已变化".into())),
+                        Ok(_) => ("failed", Some("键已删除或数据已变化，请刷新".into())),
                         Err(error) => {
                             let error = write::error(error);
                             (

@@ -40,11 +40,13 @@ const form = reactive({
   host: initial?.host || '',
   port: initial?.port ?? 6379,
   mode: initialMode,
+  mappings: (initial?.redis?.nodeMappings ?? []).map(({ source, target }) => endpointLabel(source) + ' = ' + endpointLabel(target)).join('\n'),
   seeds: (initial?.redis?.seeds ?? []).map(endpointLabel).join('\n'),
   username: initial?.username || '',
   db: initial?.redis?.db ?? 0,
   keySeparator: initial?.redis?.keySeparator ?? ':',
   readOnly: initial?.redis?.readOnly ?? false,
+  production: initial?.redis?.production ?? false,
   sshForwarding: Boolean(savedSshSessionId),
   sshSessionId: savedSshSessionId ?? '',
   tls: initial?.redis?.tls ?? false,
@@ -65,6 +67,7 @@ const sshSessions = computed(() => sshStore.savedSessions.filter(session =>
 const sshSessionAvailable = computed(() => !!form.sshSessionId.trim()
   && sshSessions.value.some(session => session.id === form.sshSessionId));
 onMounted(() => void sshStore.loadSavedSessions({ ifNeeded: true }));
+watch(() => form.production, value => { if (value) form.readOnly = true; });
 watch(form, () => { diagnostics.value = null; });
 
 function setSshForwarding(enabled) {
@@ -76,13 +79,15 @@ function setSshForwarding(enabled) {
 const sentinel = computed(() => form.mode === 'sentinel');
 const cluster = computed(() => form.mode === 'cluster');
 const endpointMatches = computed(() => {
+  if (savedSshSessionId !== (form.sshForwarding ? form.sshSessionId : null)) return false;
   if (!initial || initialMode !== form.mode || initial.host !== form.host.trim() || initial.port !== Number(form.port)
     || initial.username !== form.username.trim() || Boolean(initial.redis?.tls) !== form.tls) return false;
   if (!sentinel.value && !cluster.value) return true;
   if (sentinel.value && (initial.redis.sentinelService !== form.sentinelService.trim()
     || initial.redis.sentinelUsername !== form.sentinelUsername.trim() || !!initial.redis.sentinelTls !== form.sentinelTls)) return false;
   try {
-    return JSON.stringify(parseSeeds()) === JSON.stringify(initial.redis.seeds ?? []);
+    return JSON.stringify(parseMappings()) === JSON.stringify(initial.redis.nodeMappings ?? [])
+      && JSON.stringify(parseSeeds()) === JSON.stringify(initial.redis.seeds ?? []);
   } catch {
     return false;
   }
@@ -98,15 +103,32 @@ watch(() => form.mode, (mode, previous) => {
   form.forgetSentinelPassword = false;
 });
 
+// 映射使用服务端公布地址。TLS 将校验映射后的目标主机名。
+function parseMappings() {
+  const entries = form.mappings.split(/\n/).map(line => line.trim()).filter(Boolean);
+  if (entries.length > 128) throw new Error('最多支持 128 条节点映射');
+  return entries.map(line => {
+    const parts = line.split('=');
+    if (parts.length !== 2) throw new Error('节点映射请填写 来源地址:端口 = 目标地址:端口');
+    const [source, target] = parts.map(part => {
+      const node = parseAddress(part.trim());
+      return { ...node, host: node.host.replace(/^\[|\]$/g, '') };
+    });
+    return { source, target };
+  });
+}
+
 function parseSeeds() {
   const addresses = form.seeds.split(/[\n,]/).map(address => address.trim()).filter(Boolean);
   if (addresses.length > 15) throw new Error('最多填写 15 个备用节点。');
-  return addresses.map(address => {
-    const parsed = address.match(/^(\[[^\]\s]+\]|[^:\s]+):(\d+)$/);
-    const port = Number(parsed?.[2]);
-    if (!parsed || port < 1 || port > 65535) throw new Error('备用节点请使用 host:port 或 [IPv6]:port。');
-    return { host: parsed[1], port };
-  });
+  return addresses.map(parseAddress);
+}
+
+function parseAddress(address) {
+  const parsed = address.match(/^(\[[^\]\s]+\]|[^:\s]+):(\d+)$/);
+  const port = Number(parsed?.[2]);
+  if (!parsed || port < 1 || port > 65535) throw new Error('节点地址请使用 host:port 或 [IPv6]:port。');
+  return { host: parsed[1], port };
 }
 
 function readInteger(value, label, min, max) {
@@ -136,9 +158,12 @@ function connectionConfig() {
   }
   const redis = {
     mode: form.mode, db, tls: form.tls, keySeparator: form.keySeparator,
-    readOnly: form.readOnly, sshSessionId: form.sshForwarding ? form.sshSessionId : null,
+    production: form.production, readOnly: form.readOnly, sshSessionId: form.sshForwarding ? form.sshSessionId : null,
   };
-  if (sentinel.value || cluster.value) redis.seeds = seeds;
+  if (sentinel.value || cluster.value) {
+    redis.seeds = seeds;
+    redis.nodeMappings = parseMappings();
+  }
   if (sentinel.value) Object.assign(redis, {
     sentinelService: form.sentinelService.trim(),
     sentinelUsername: form.sentinelUsername.trim(),
@@ -206,8 +231,7 @@ defineExpose({
 <template>
   <section aria-label="Redis 会话配置" class="text-foreground" :class="{ 'h-full min-h-0 overflow-auto': !embedded }">
     <header v-if="!embedded" class="border-b border-border px-4 py-3">
-      <p class="text-xs text-muted-foreground">会话 · Redis</p>
-      <h2 class="mt-1 text-base font-semibold">{{ initial ? '编辑 Redis 会话' : '新建 Redis 会话' }}</h2>
+      <h2 class="text-base font-semibold">{{ initial ? '编辑 Redis 会话' : '新建 Redis 会话' }}</h2>
     </header>
     <form ref="formRef" class="redis-profile-form max-w-xl" :class="{ 'px-4 py-3': !embedded }"
       autocomplete="off" novalidate @submit.prevent="submit('save')">
@@ -220,7 +244,7 @@ defineExpose({
               <Input id="redis-profile-name" v-model="form.name" class="redis-field-control" size="sm" required />
             </div>
             <div class="form-item">
-              <Label for="redis-profile-group">分组标签</Label>
+              <Label for="redis-profile-group">分组</Label>
               <Input id="redis-profile-group" v-model="form.group" class="redis-field-control" size="sm" />
             </div>
             <div class="form-item">
@@ -242,13 +266,13 @@ defineExpose({
             <div v-if="sentinel || cluster" class="form-item">
               <Label for="redis-profile-seeds">备用节点</Label>
               <Textarea id="redis-profile-seeds" v-model="form.seeds" class="redis-field-control text-xs" rows="2"
-                :placeholder="sentinel ? '每行一个，例如 redis-sentinel-2:26379' : '每行一个，例如 redis-node-2:6379'" />
+                :placeholder="sentinel ? 'redis-sentinel-2:26379\nredis-sentinel-3:26379' : 'redis-node-2:6379\nredis-node-3:6379'" />
             </div>
-            <section v-if="sentinel" aria-label="哨兵认证">
+            <section v-if="sentinel" aria-label="哨兵认证" class="my-3 border-y py-3">
               <div class="form-item">
                 <Label for="redis-profile-sentinel-service">主节点服务名</Label>
                 <Input id="redis-profile-sentinel-service" v-model="form.sentinelService" class="redis-field-control"
-                  size="sm" placeholder="例如 mymaster" required />
+                  size="sm" placeholder="mymaster" required />
               </div>
               <div class="form-item">
                 <Label for="redis-profile-sentinel-user">哨兵用户</Label>
@@ -258,7 +282,7 @@ defineExpose({
                 <Label for="redis-profile-sentinel-password">哨兵密码</Label>
                 <div class="redis-field-control grid justify-items-start gap-1">
                   <Input id="redis-profile-sentinel-password" v-model="form.sentinelPassword" type="password" autocomplete="new-password"
-                    class="min-h-8" size="sm" :placeholder="retainedSentinelPassword ? '留空保留系统凭据' : '无密码可留空'" />
+                    class="min-h-8" size="sm" :placeholder="retainedSentinelPassword ? '留空保留已存密码' : '可选'" />
                   <Button v-if="retainedSentinelPassword" size="xs" variant="ghost" type="button" @click="form.forgetSentinelPassword = true">移除已保存密码</Button>
                   <Button v-else-if="form.forgetSentinelPassword" size="xs" variant="ghost" type="button" @click="form.forgetSentinelPassword = false">撤销移除密码</Button>
                 </div>
@@ -272,13 +296,13 @@ defineExpose({
             </section>
             <div class="form-item">
               <Label for="redis-profile-user">{{ sentinel ? '数据节点用户' : '用户名' }}</Label>
-              <Input id="redis-profile-user" v-model="form.username" class="redis-field-control" size="sm" placeholder="默认用户可留空" />
+              <Input id="redis-profile-user" v-model="form.username" class="redis-field-control" size="sm" placeholder="default" />
             </div>
             <div class="form-item">
               <Label for="redis-profile-password">{{ sentinel ? '数据节点密码' : '密码' }}</Label>
               <div class="redis-field-control grid justify-items-start gap-1">
                 <Input id="redis-profile-password" v-model="form.password" type="password" autocomplete="new-password"
-                  class="min-h-8" size="sm" :placeholder="retainedPassword ? '留空保留系统凭据' : '无密码可留空'" />
+                  class="min-h-8" size="sm" :placeholder="retainedPassword ? '留空保留已存密码' : '可选'" />
                 <Button v-if="retainedPassword" size="xs" variant="ghost" type="button" @click="form.forgetPassword = true">移除已保存密码</Button>
                 <Button v-else-if="form.forgetPassword" size="xs" variant="ghost" type="button" @click="form.forgetPassword = false">撤销移除密码</Button>
               </div>
@@ -297,13 +321,13 @@ defineExpose({
           </div>
           <div v-show="activeSection === 'connection'">
             <div class="form-item">
-              <Label for="redis-profile-timeout">连接超时</Label>
+              <Label for="redis-profile-timeout">超时（秒）</Label>
               <Input id="redis-profile-timeout" v-model="form.connectTimeout" class="redis-field-control" type="text" inputmode="numeric"
-                size="sm" placeholder="秒，例如 5" required />
+                size="sm" placeholder="5" required />
             </div>
-            <dl v-if="diagnostics" class="mt-2 grid gap-1 rounded-md border border-border p-2 text-xs" aria-label="连接诊断">
-              <div v-for="item in redisCapabilityRows(diagnostics)" :key="item.label" class="grid grid-cols-[4rem_minmax(0,1fr)] gap-2">
-                <dt class="text-muted-foreground">{{ item.label }}</dt>
+            <dl v-if="diagnostics" class="mt-4 grid gap-2 border-t pt-4" aria-label="连接诊断">
+              <div v-for="item in redisCapabilityRows(diagnostics)" :key="item.label" class="form-item">
+                <dt class="w-24 shrink-0 pr-2 text-right text-muted-foreground max-[520px]:w-[76px]">{{ item.label }}</dt>
                 <dd :class="{ 'text-destructive': item.error }">{{ item.value }}</dd>
               </div>
             </dl>
@@ -314,16 +338,31 @@ defineExpose({
               <div class="redis-field-control flex min-h-8 items-center gap-2">
                 <Switch id="redis-profile-ssh-forwarding" :model-value="form.sshForwarding" size="sm"
                   :disabled="!!pending" @update:model-value="setSshForwarding" />
-                <span v-if="!form.sshForwarding" class="text-xs text-muted-foreground">直接连接</span>
               </div>
             </div>
             <div v-if="form.sshForwarding" class="form-item">
-              <Label for="redis-profile-ssh-session">所属会话</Label>
+              <Label for="redis-profile-ssh-session">SSH 会话</Label>
               <TunnelSessionTreeSelect id="redis-profile-ssh-session" v-model="form.sshSessionId" class="redis-field-control"
                 :sessions="sshSessions" :group-order="sshStore.groupOrder" compact :disabled="!!pending" />
             </div>
+            <div v-if="sentinel || cluster" class="form-item">
+              <Label for="redis-profile-mapping">节点映射</Label>
+              <div class="redis-field-control">
+                <Textarea id="redis-profile-mapping" v-model="form.mappings" rows="2" class="font-mono text-xs" placeholder="10.0.0.5:6379 = redis.example.com:6379"
+                  :title="form.sshForwarding ? '公布地址 = SSH 服务器可达地址，每行一组' : '公布地址 = 实际地址，每行一组'" />
+              </div>
+            </div>
+            <p v-if="initial && !endpointMatches && (initial.redis?.passwordSaved || initial.redis?.sentinelPasswordSaved)" class="text-xs text-destructive">
+              目标已变更，请重新填写密码。
+            </p>
+            <div class="form-item mt-3 border-t pt-3">
+              <Label for="redis-profile-production">生产环境</Label>
+              <div class="redis-field-control flex items-center gap-2">
+                <Switch id="redis-profile-production" v-model="form.production" size="sm" :disabled="!!pending" />
+              </div>
+            </div>
             <div class="form-item">
-              <Label for="redis-profile-read-only">只读会话</Label>
+              <Label for="redis-profile-read-only">只读</Label>
               <div class="redis-field-control flex min-h-8 items-center">
                 <Switch id="redis-profile-read-only" v-model="form.readOnly" size="sm" :disabled="!!pending" />
               </div>
@@ -331,7 +370,7 @@ defineExpose({
             <div class="form-item">
               <Label for="redis-profile-separator">键分隔符</Label>
               <Input id="redis-profile-separator" v-model="form.keySeparator" class="redis-field-control" size="sm"
-                autocomplete="off" placeholder="默认 :，留空使用平铺列表" />
+                autocomplete="off" placeholder="不分组" />
             </div>
           </div>
         </div>

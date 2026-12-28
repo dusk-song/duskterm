@@ -1,9 +1,8 @@
-import { encodeText, validateStringInput } from './redisBytes.js';
+import { encodeText, maxBulkBytes, validateStringInput } from './redisBytes.js';
 import { editableRedisType } from './redisTypes.js';
 
 const encoder = new TextEncoder();
 const maxKeyBytes = 8192;
-const maxValueBytes = 65536;
 const maxTtlSeconds = 31536000000;
 
 export const redisTtlUnits = [
@@ -44,9 +43,9 @@ export function validateRedisCreateKey(draft) {
   if (!keyBytes) errors.key = '请输入键名';
   else if (keyBytes > maxKeyBytes) errors.key = '键名不能超过 8 KiB';
   if (!editableRedisType.has(draft.kind)) errors.kind = '请选择可创建的键类型';
-  if (fieldBytes > maxKeyBytes) errors.field = '字段名不能超过 8 KiB';
+  if (fieldBytes > maxBulkBytes) errors.field = '字段名不能超过 512 MiB';
   if (stringResult?.error) errors.value = stringResult.error;
-  else if (valueBytes > maxValueBytes) errors.value = '值不能超过 64 KiB';
+  else if (valueBytes > maxBulkBytes) errors.value = '值不能超过 512 MiB';
   if (score === null) errors.score = '请输入有效的有限数值';
 
   let ttlMs = 0;

@@ -1,6 +1,5 @@
 <script setup>
 import { computed } from 'vue';
-import { HelpCircle } from '@lucide/vue';
 import { redisModeLabels } from '@/stores/redis';
 import { parseRedisInfo } from './redisInfo';
 import { formatRedisEndpoint } from './redisTopology';
@@ -47,8 +46,7 @@ const connection = computed(() => {
     { label: mode.value === 'sentinel' ? '哨兵入口' : mode.value === 'cluster' ? '集群入口' : '连接地址', value: formatRedisEndpoint(config) || '—' },
     { label: '连接模式', value: redisModeLabels[mode.value] ?? mode.value },
     ...(mode.value === 'sentinel' && props.session.primary ? [{ label: '当前主节点', value: formatRedisEndpoint(props.session.primary) || '—' }] : []),
-    { label: '当前数据库', value: 'DB ' + props.database },
-    { label: mode.value === 'cluster' ? '集群键数' : '当前库键数', value: count ?? '—' },
+    { label: mode.value === 'cluster' ? '集群键数' : 'DB ' + props.database + ' 键数', value: count ?? '—' },
     { label: 'ACL 用户', value: config.username || 'default' },
     { label: '传输方式', value: (options.sshSessionId?.trim() ? 'SSH 转发' : '直接连接') + ' · ' + (options.tls ? 'TLS 加密' : 'TCP') },
     { label: '键分隔符', value: options.keySeparator === '' ? '不分组' : options.keySeparator ?? ':' },
@@ -72,38 +70,33 @@ const runtime = computed(() => {
   ];
 });
 const groups = computed(() => [
-  { title: '连接信息', rows: connection.value },
-  { title: '运行情况', rows: runtime.value },
-  ...(props.session.capabilities ? [{ title: '连接诊断', rows: redisCapabilityRows(props.session.capabilities) }] : []),
+  { title: '连接', rows: connection.value },
+  { title: '运行', rows: runtime.value },
+  ...(props.session.capabilities ? [{ title: '诊断', rows: redisCapabilityRows(props.session.capabilities) }] : []),
 ]);
 
 </script>
 
 <template>
   <section class="redis-overview mx-auto w-full max-w-6xl px-4 py-5" aria-label="Redis 连接概览">
-    <header class="mb-8 flex flex-wrap items-start justify-between gap-3">
-      <div>
-        <h2 class="text-base font-semibold tracking-wide">连接概览</h2>
-        <p class="mt-2 flex items-start gap-2 leading-relaxed text-muted-foreground">
-          <HelpCircle class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-          <span>从左侧选择一个键，查看或编辑其中的数据。</span>
-        </p>
-      </div>
-      <p v-if="updatedTime" class="pt-1 text-xs text-muted-foreground">{{ session.status !== 'connected' ? '上次查询' : pending ? '更新中…' : '查询于' }} {{ updatedTime }}</p>
+    <header class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
+      <h2 class="min-w-0 break-all text-base font-semibold">{{ session.name }}</h2>
+      <span v-if="mode === 'cluster'" class="mr-auto text-xs text-muted-foreground">槽位 0 主节点</span>
+      <time v-if="updatedTime" class="font-mono text-xs text-muted-foreground">{{ session.status !== 'connected' ? '上次同步 ' : pending ? '更新中…' : '' }}{{ updatedTime }}</time>
     </header>
 
-    <div class="redis-overview-metrics mb-9 grid gap-x-8 gap-y-6 border-b border-border pb-7" aria-label="运行指标">
+    <div class="redis-overview-metrics mb-5 grid gap-x-6 gap-y-4 border-b border-border pb-5" aria-label="运行指标">
       <div v-for="item in metrics" :key="item.label" class="min-w-0">
-        <p class="mb-3 text-muted-foreground">{{ item.label }}</p>
-        <p class="break-words font-mono font-medium leading-6">{{ item.value }}</p>
+        <p class="mb-1 text-muted-foreground">{{ item.label }}</p>
+        <p class="break-words font-mono text-base font-medium tabular-nums">{{ item.value }}</p>
       </div>
     </div>
 
-    <div class="redis-overview-groups grid gap-x-12 gap-y-9">
+    <div class="redis-overview-groups grid gap-x-10 gap-y-6">
       <section v-for="group in groups" :key="group.title" :aria-label="group.title" class="min-w-0">
-        <h3 class="mb-5 font-semibold">{{ group.title }}</h3>
-        <dl class="grid gap-4">
-          <div v-for="item in group.rows" :key="item.label" class="grid grid-cols-[6rem_minmax(0,1fr)] items-baseline gap-4 leading-6">
+        <h3 class="mb-3 font-semibold">{{ group.title }}</h3>
+        <dl class="grid gap-2">
+          <div v-for="item in group.rows" :key="item.label" class="grid grid-cols-[6rem_minmax(0,1fr)] items-baseline gap-2 leading-5">
             <dt class="text-muted-foreground">{{ item.label }}</dt>
             <dd class="min-w-0 break-all font-mono" :class="{ 'text-destructive': item.error }">{{ item.value }}</dd>
           </div>
@@ -111,13 +104,8 @@ const groups = computed(() => [
       </section>
     </div>
 
-    <p v-if="mode === 'cluster'" class="mt-8 flex items-start gap-2 leading-relaxed text-muted-foreground">
-      <HelpCircle class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-      <span>版本、内存及运行指标来自槽位 0 对应的主节点，键数为集群统计。</span>
-    </p>
-    <p v-if="error" role="status" class="mt-5 flex items-start gap-2 break-words leading-relaxed text-muted-foreground">
-      <HelpCircle class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-      <span class="min-w-0">运行信息暂时无法读取：{{ error }}<template v-if="report !== null">；当前保留上次查询结果。</template></span>
+    <p v-if="error" role="status" class="mt-4 break-words text-destructive">
+      {{ error }}<template v-if="report !== null"> · 显示上次结果</template>
     </p>
   </section>
 </template>
@@ -129,5 +117,8 @@ const groups = computed(() => [
 @container (min-width: 620px) {
   .redis-overview-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .redis-overview-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (min-width: 940px) {
+  .redis-overview-groups { grid-template-columns: 1.2fr 1fr 1fr; }
 }
 </style>

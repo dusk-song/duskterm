@@ -86,7 +86,7 @@ function submit() {
               <Textarea :id="id + '-value'" :model-value="form.value" rows="5" class="font-mono" :disabled="busy"
                 :aria-invalid="!!result.errors.value" @update:model-value="update('value', $event)" />
               <p v-if="result.errors.value" class="text-xs text-destructive" role="alert">{{ result.errors.value }}</p>
-              <p v-else class="text-right text-xs text-muted-foreground">{{ result.valueBytes }} B / 64 KiB</p>
+              <p v-else class="text-right text-xs text-muted-foreground">{{ result.valueBytes }} B</p>
             </div>
             <div v-if="form.kind === 'zset'" class="grid gap-1.5">
               <Label :for="id + '-score'">分数</Label>

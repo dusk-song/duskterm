@@ -1,17 +1,29 @@
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const utf8Encoder = new TextEncoder();
-const maxStringBytes = 65536;
+// 与 Rust 端 MAX_BULK_BYTES 一致，按 Redis 默认单个 bulk string 的字节数校验写入。
+export const maxBulkBytes = 512 * 1024 * 1024;
+const maxGzipOutputBytes = 16 * 1024 * 1024;
 
-export const decodeBytes = text => Uint8Array.from(atob(text), char => char.charCodeAt(0));
+export function decodeBytes(text) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
 export function complete(value) {
   if (!value) return false;
   const padding = value.base64.endsWith('==') ? 2 : value.base64.endsWith('=') ? 1 : 0;
   return value.base64.length / 4 * 3 - padding === value.length;
 }
 function encodeBytes(bytes) {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
+  if (bytes.toBase64) return bytes.toBase64();
+  // 旧版 WebView 分块转换，避免大值展开参数超过调用栈。
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 16384) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + 16384)));
+  }
+  return btoa(chunks.join(''));
 }
 export const encodeText = text => encodeBytes(utf8Encoder.encode(text));
 export function readText(value) {
@@ -26,6 +38,7 @@ export function readText(value) {
   return null;
 }
 export function byteLabel(value, text = readText(value)) {
+  if (value && !complete(value)) return '已截断 · ' + value.length + ' B';
   return text != null && !/[\x00-\x1f\x7f]/.test(text) ? text || '（空）' : '二进制 · ' + (value?.length ?? 0) + ' B';
 }
 export const decodeText = bytes => utf8.decode(bytes);
@@ -40,15 +53,15 @@ export function formatStringInput(value, format) {
 }
 
 export function validateStringInput({ format, text }) {
-  const tooLarge = { error: 'String 值最多支持写入 64 KiB。' };
-  if (text.length > maxStringBytes * 4) return tooLarge;
+  const tooLarge = { error: 'String 值超过 Redis 默认的 512 MiB 上限。' };
+  if (text.length > maxBulkBytes * 4) return tooLarge;
   let bytes;
   if (format === 'utf8') {
     bytes = utf8Encoder.encode(text);
   } else {
     const compact = text.replace(/[ \t\r\n]/g, '');
     if (format === 'hex') {
-      if (compact.length > maxStringBytes * 2) return tooLarge;
+      if (compact.length > maxBulkBytes * 2) return tooLarge;
       if (compact.length % 2 || /[^0-9a-f]/i.test(compact)) {
         return { error: '请输入完整的十六进制字节对。' };
       }
@@ -57,7 +70,7 @@ export function validateStringInput({ format, text }) {
         bytes[index] = Number.parseInt(compact.slice(index * 2, index * 2 + 2), 16);
       }
     } else {
-      if (compact.length > Math.ceil(maxStringBytes / 3) * 4) return tooLarge;
+      if (compact.length > Math.ceil(maxBulkBytes / 3) * 4) return tooLarge;
       const invalid = { error: '请输入标准 Base64，并保留末尾所需的等号。' };
       if (compact.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) return invalid;
       try {
@@ -66,11 +79,11 @@ export function validateStringInput({ format, text }) {
         return invalid;
       }
       if (encodeBytes(bytes) !== compact) return invalid;
-      if (bytes.length > maxStringBytes) return tooLarge;
+      if (bytes.length > maxBulkBytes) return tooLarge;
       return { base64: compact, length: bytes.length };
     }
   }
-  if (bytes.length > maxStringBytes) return tooLarge;
+  if (bytes.length > maxBulkBytes) return tooLarge;
   return { base64: encodeBytes(bytes), length: bytes.length };
 }
 
@@ -88,40 +101,43 @@ export function hex(bytes) {
 }
 
 export function formatJson(text) {
+  // 只在解析视图忽略 UTF-8 BOM。保留原始数字和转义，避免大整数经过 Number 后被舍入。
+  text = text.replace(/^\uFEFF/, '');
   JSON.parse(text);
+  // 大文档保留完整原文，避免分词、缩进倍增内存。
+  if (text.length > 524288) return text;
   const tokens = text.match(/"(?:\\.|[^"\\])*"|[^{}\[\],:\s"]+|[{}\[\],:]/g);
   let depth = 0;
   let size = text.length;
   const indent = () => '\n' + '  '.repeat(depth);
-  return tokens.map((token, index) => {
+  const out = [];
+  for (const [index, token] of tokens.entries()) {
     size += depth * 2 + 2;
-    if (depth > 64 || size > 524288) throw new Error('JSON 格式化超出预览上限');
+    if (depth > 64 || size > 524288) return text;
     if (token === '{' || token === '[') {
       depth += 1;
-      return token + (['}', ']'].includes(tokens[index + 1]) ? '' : indent());
-    }
-    if (token === '}' || token === ']') {
+      out.push(token, ['}', ']'].includes(tokens[index + 1]) ? '' : indent());
+    } else if (token === '}' || token === ']') {
       depth -= 1;
-      return (['{', '['].includes(tokens[index - 1]) ? '' : indent()) + token;
-    }
-    if (token === ',') return token + indent();
-    if (token === ':') return ': ';
-    return token;
-  }).join('');
+      out.push(['{', '['].includes(tokens[index - 1]) ? '' : indent(), token);
+    } else if (token === ',') out.push(token, indent());
+    else if (token === ':') out.push(': ');
+    else out.push(token);
+  }
+  return out.join('');
 }
 
 export async function decompressGzip(bytes) {
   const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunks = [];
   let size = 0;
-  let text = '';
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
+      if (done) return new Uint8Array(await new Blob(chunks).arrayBuffer());
       size += value.byteLength;
-      if (size > 65536) throw new Error('解压结果超过预览上限');
-      text += decoder.decode(value, { stream: true });
+      if (size > maxGzipOutputBytes) throw new Error('解压结果超过预览上限');
+      chunks.push(value);
     }
   } finally {
     await reader.cancel().catch(() => {});

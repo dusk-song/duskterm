@@ -6,7 +6,8 @@ local budget = 262144
 local collected = {}
 local rounds = 0
 -- Scan several bounded batches per request, especially when MATCH is sparse.
-while rounds < 8 do
+-- 一次脚本最多两轮；大范围搜索让出主线程后由客户端接续。
+while rounds < 2 do
     local request = redis.call('SCAN', cursor, 'MATCH', ARGV[2], 'COUNT', count)
     local remaining = budget
     local keys = {}
@@ -38,7 +39,7 @@ while rounds < 8 do
         cursor = request[1]
         rounds = rounds + 1
         if cursor == '0' or #collected >= 512 then break end
-        if #keys < count / 8 then count = math.min(2048, count * 2) end
+        if #keys < count / 8 then count = math.min(512, count * 2) end
     end
 end
 return {cursor, collected}

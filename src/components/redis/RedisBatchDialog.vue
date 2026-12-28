@@ -75,6 +75,7 @@ async function submit() {
           </TableBody>
         </Table>
       </div>
+      <p v-if="!results && action === 'delete'" class="text-xs text-destructive">同名键被替换后仍可能删除。</p>
       <p v-if="error" class="text-sm text-destructive" role="alert">{{ error }}</p>
       <DialogFooter>
         <Button type="button" variant="outline" :disabled="running" @click="emit('close')">{{ results ? '关闭' : '取消' }}</Button>

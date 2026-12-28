@@ -48,13 +48,7 @@ pub(super) async fn capabilities(connection: &mut Connection, read_only: bool) -
                 .await
                 .map_err(redis_error)
         },
-        async {
-            cmd("INFO")
-                .arg("server")
-                .query_async::<String>(&mut status_connection)
-                .await
-                .map_err(redis_error)
-        },
+        async { data::read_instance_info(&mut status_connection, "server").await },
         async {
             if let Connection::Cluster(cluster, _) = &mut topology_connection {
                 let mut command = cmd("CLUSTER");
@@ -159,7 +153,7 @@ pub async fn redis_inspect(
     }
     // Base64 may take more characters than the decoded key or member.
     let argument = if binary {
-        data::bytes(argument, data::MAX_VALUE)?
+        data::bytes(argument, data::MAX_BULK_BYTES)?
     } else {
         argument.as_bytes().to_vec()
     };

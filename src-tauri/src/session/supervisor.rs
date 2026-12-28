@@ -234,10 +234,16 @@ impl SessionSupervisor {
         config: ssh::SshConfig,
     ) -> Result<ssh::SharedTunnelSshConnection, String> {
         let id = format!("redis-ssh-{}", uuid::Uuid::new_v4());
+        // Redis 连接可在等待 SSH 主机密钥时取消，Future 被丢弃也要移除登记。
+        struct PendingHostkey<'a>(&'a SessionSupervisor, &'a str);
+        impl Drop for PendingHostkey<'_> {
+            fn drop(&mut self) {
+                self.0.pending_ssh_hostkeys.lock().unwrap().remove(self.1);
+            }
+        }
         let pending = self.ssh_hostkey_decision(&id);
-        let result = ssh::connect_shared_ssh_runtime(app, pending, id.clone(), config, None).await;
-        self.pending_ssh_hostkeys.lock().unwrap().remove(&id);
-        result
+        let _guard = PendingHostkey(self, &id);
+        ssh::connect_shared_ssh_runtime(app, pending, id.clone(), config, None).await
     }
 
     fn sftp_hostkey_decision(&self, session_id: &str) -> super::state::SftpHostkeys {

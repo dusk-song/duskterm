@@ -1,15 +1,17 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { HelpCircle } from '@lucide/vue';
+import { HelpCircle, Pause, Play, Trash2 } from '@lucide/vue';
+import RedisIconButton from './RedisIconButton.vue';
 import { Button } from '@/components/ui/button';
 import { TooltipHint } from '@/components/ui/tooltip';
 
 const props = defineProps({
   state: { type: Object, required: true },
   connected: Boolean,
+  remember: Boolean,
   commandHelp: { type: String, required: true },
 });
-const emit = defineEmits(['execute', 'update-command']);
+const emit = defineEmits(['execute', 'update-command', 'clear', 'toggle-history']);
 
 const transcript = ref(null);
 const editor = ref(null);
@@ -95,7 +97,7 @@ function handleCommandKey(event) {
   if (event.key === 'Enter') {
     event.preventDefault();
     if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (props.connected && !props.state.log.at(-1)?.pending) {
+    if (props.connected && (!props.state.log.at(-1)?.pending || /^(?:P?UNSUBSCRIBE|QUIT|RESET)$/i.test(props.state.command.trim()))) {
       resetHistory();
       notice.value = '';
       followOutput = true;
@@ -152,14 +154,21 @@ defineExpose({ focusCommand });
       </div>
       <div class="absolute end-3 top-2.5">
         <TooltipHint :text="commandHelp">
-          <Button type="button" variant="ghost" size="icon-sm" aria-label="支持的 Redis 命令"><HelpCircle /></Button>
+          <Button type="button" variant="ghost" size="icon-sm" aria-label="控制台帮助"><HelpCircle /></Button>
         </TooltipHint>
       </div>
     </section>
     <aside class="redis-console-history flex min-h-0 min-w-0 flex-col border-l border-border pl-3">
-      <h3 class="mb-2 shrink-0 font-semibold">命令历史</h3>
+      <div class="mb-2 flex flex-wrap items-center gap-1">
+        <h3 class="mr-auto font-semibold">命令历史</h3>
+        <RedisIconButton variant="ghost" :label="remember ? '暂停并清除命令历史' : '启用命令历史'" @click="emit('toggle-history')">
+          <Pause v-if="remember" /><Play v-else />
+        </RedisIconButton>
+        <RedisIconButton variant="ghost" label="清空输出和历史" :disabled="state.log.at(-1)?.pending || (!state.log.length && !state.history.length)"
+          @click="emit('clear')"><Trash2 /></RedisIconButton>
+      </div>
       <div class="redis-console-history-list min-h-0 flex-1 overflow-auto">
-        <p v-if="!state.history.length" class="py-2 text-muted-foreground">执行过的命令会显示在这里。</p>
+        <p v-if="!remember" class="py-2 text-muted-foreground" role="status">已暂停</p>
         <TooltipHint v-for="item in state.history" :key="item" :text="item.length > 360 ? '点击回填完整命令' : ''">
           <Button type="button" variant="ghost" size="sm"
             class="redis-console-history-row !block !h-auto min-h-11 w-full min-w-0 px-2 py-2 text-left !transition-none"

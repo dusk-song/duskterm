@@ -1,9 +1,12 @@
-use super::{redis_error, ssh_transport::SshTransport, write::WriteHistory, Endpoint, Mode, Passwords};
+use super::{
+    redis_error, ssh_transport::SshTransport, write::WriteHistory, Endpoint, Mode, Passwords,
+};
 use crate::storage::SessionConfig;
 use ::redis::{
     aio::{ConnectionLike, MultiplexedConnection},
-    cluster::ClusterClient,
+    cluster::{ClusterClient, NodeAddress},
     cluster_async::ClusterConnection,
+    cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, Slot, SlotAddr},
     AsyncConnectionConfig, Client, Cmd, ConnectionAddr, ConnectionInfo, FromRedisValue,
     IntoConnectionInfo, Pipeline, ProtocolVersion, RedisConnectionInfo, RedisFuture, RedisResult,
     Value,
@@ -26,6 +29,25 @@ pub(super) enum Connection {
     Cluster(ClusterConnection, Arc<Access>),
 }
 
+impl Connection {
+    // INFO、PING 和节点运维命令只取一个稳定分片，避免按 String 解析集群返回的 Map。
+    pub(super) async fn single_node(&mut self, command: Cmd) -> RedisResult<Value> {
+        match self {
+            Self::Direct(connection) => command.query_async(connection).await,
+            Self::Cluster(cluster, _) => {
+                let route = Route::with_slot(Slot::new(0).unwrap(), SlotAddr::Master);
+                cluster
+                    .route_command(
+                        command,
+                        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route)),
+                    )
+                    .await?
+                    .extract_error()
+            }
+        }
+    }
+}
+
 impl ConnectionLike for Connection {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         match self {
@@ -45,7 +67,7 @@ impl ConnectionLike for Connection {
                 let Some(endpoint) = parse_endpoint(address) else {
                     return Err(error);
                 };
-                let mut target = access.connect(&endpoint, 0).await?;
+                let mut target = access.connect(access.mapped(&endpoint), 0).await?;
                 if error.code() == Some("ASK") {
                     let replies = ::redis::pipe()
                         .cmd("ASKING")
@@ -94,6 +116,7 @@ pub(super) struct Access {
     tls: bool,
     timeout: Duration,
     ssh: Option<SshTransport>,
+    mappings: HashMap<Endpoint, Endpoint>,
 }
 
 #[derive(serde::Serialize)]
@@ -103,6 +126,10 @@ pub struct SentinelNode {
 }
 
 impl Access {
+    fn mapped<'a>(&'a self, endpoint: &'a Endpoint) -> &'a Endpoint {
+        self.mappings.get(endpoint).unwrap_or(endpoint)
+    }
+
     fn endpoint(&self, endpoint: &Endpoint, db: u32) -> RedisResult<ConnectionInfo> {
         let host = endpoint.host.trim_matches(['[', ']']).to_owned();
         let addr = if self.tls {
@@ -170,15 +197,22 @@ pub(super) struct Runtime {
     seeds: Vec<Endpoint>,
     sentinel_service: String,
     primary: Mutex<Option<(Endpoint, Instant)>>,
+    pub(super) scan_nodes: Mutex<Option<(Instant, Vec<super::data::ClusterNode>)>>,
     browse: Mutex<Option<CachedConnection>>,
     console: Mutex<Option<CachedConnection>>,
     pub(super) closed: AtomicBool,
     requests: Arc<Semaphore>,
     pub(super) writes: WriteHistory,
+    // 流式控制台独立于浏览和交互命令，在会话关闭前先停止订阅。
+    pub(super) stop_feed: tokio::sync::watch::Sender<u64>,
 }
 
 impl Runtime {
-    pub(super) fn new(profile: SessionConfig, passwords: Passwords, ssh: Option<SshTransport>) -> Self {
+    pub(super) fn new(
+        profile: SessionConfig,
+        passwords: Passwords,
+        ssh: Option<SshTransport>,
+    ) -> Self {
         let options = profile.redis.clone().unwrap_or_default();
         let timeout = Duration::from_secs(profile.connect_timeout.unwrap_or(5).clamp(1, 30));
         let data = Arc::new(Access {
@@ -187,6 +221,11 @@ impl Runtime {
             tls: options.tls,
             timeout,
             ssh: ssh.clone(),
+            mappings: options
+                .node_mappings
+                .into_iter()
+                .map(|m| (m.source, m.target))
+                .collect(),
         });
         let sentinel = Access {
             username: options.sentinel_username,
@@ -194,6 +233,7 @@ impl Runtime {
             tls: options.sentinel_tls,
             timeout,
             ssh,
+            mappings: HashMap::new(),
         };
         let mut seeds = vec![Endpoint {
             host: profile.host.clone(),
@@ -208,11 +248,13 @@ impl Runtime {
             seeds,
             sentinel_service: options.sentinel_service,
             primary: Mutex::default(),
+            scan_nodes: Mutex::default(),
             browse: Mutex::default(),
             console: Mutex::default(),
             closed: AtomicBool::new(false),
             requests: Arc::new(Semaphore::new(SESSION_REQUESTS as usize)),
             writes: WriteHistory::default(),
+            stop_feed: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -233,6 +275,7 @@ impl Runtime {
 
     pub(super) async fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.stop_feed.send_modify(|v| *v = v.wrapping_add(1));
         let _drained = self.requests.acquire_many(SESSION_REQUESTS).await;
         self.browse.lock().await.take();
         self.console.lock().await.take();
@@ -242,51 +285,49 @@ impl Runtime {
     }
 
     async fn discover_primary(&self) -> Result<Endpoint, String> {
-        let pending = FuturesUnordered::new();
+        // 每个哨兵独立完成发现和角色验证，慢主节点不阻塞其余候选。
+        let checked = Mutex::new(HashSet::new());
+        let mut pending = FuturesUnordered::new();
         for seed in &self.seeds {
+            let checked = &checked;
             pending.push(async move {
-                let mut connection = self.sentinel.connect(seed, 0).await?;
-                ::redis::cmd("SENTINEL")
-                    .arg("GET-MASTER-ADDR-BY-NAME")
+                let mut connection = self.sentinel.connect(seed, 0).await.map_err(redis_error)?;
+                let answer = ::redis::cmd("SENTINEL").arg("GET-MASTER-ADDR-BY-NAME")
                     .arg(&self.sentinel_service)
-                    .query_async::<Option<(String, u16)>>(&mut connection)
-                    .await
+                    .query_async::<Option<(String, u16)>>(&mut connection).await.map_err(redis_error)?;
+                let Some((host, port)) = answer else { return Err("哨兵未找到服务，请检查主节点服务名".to_owned()) };
+                let endpoint = Endpoint { host: host.trim_matches(['[', ']']).into(), port };
+                if !endpoint.valid() { return Err("哨兵返回的主节点地址无效".into()) }
+                let endpoint = self.data.mapped(&endpoint).clone();
+                if !checked.lock().await.insert(endpoint.clone()) { return Ok(None) }
+                let mut connection = self.data.connect(&endpoint, 0).await.map_err(|error| {
+                    let reason = redis_error(error);
+                    if reason.starts_with("Redis 网络") {
+                        format!("Redis 网络连接失败，无法访问哨兵主节点 {}:{}，请检查节点映射或 SSH 转发", endpoint.host, endpoint.port)
+                    } else { reason }
+                })?;
+                if is_primary(&mut connection).await.map_err(redis_error)? {
+                    Ok(Some(endpoint))
+                } else {
+                    Err("Redis 网络连接失败，哨兵返回副本，正在等待主节点切换".into())
+                }
             });
         }
-        let mut pending = pending;
-        let mut auth_error = None;
-        let mut checked = HashSet::new();
+        let mut failure = None;
         while let Some(answer) = pending.next().await {
             match answer {
-                Ok(Some((host, port))) => {
-                    let endpoint = Endpoint { host, port };
-                    if endpoint.valid() && checked.insert(endpoint.clone()) {
-                        let role = async {
-                            let mut connection = self.data.connect(&endpoint, 0).await?;
-                            is_primary(&mut connection).await
-                        }
-                        .await;
-                        match role {
-                            Ok(true) => return Ok(endpoint),
-                            Err(error)
-                                if matches!(
-                                    error.code(),
-                                    Some("NOAUTH" | "WRONGPASS" | "NOPERM")
-                                ) =>
-                            {
-                                auth_error = Some(redis_error(error));
-                            }
-                            _ => {}
-                        }
+                Ok(Some(endpoint)) => return Ok(endpoint),
+                Ok(None) => {}
+                Err(reason) => {
+                    if failure.as_ref().is_none_or(|r: &String| {
+                        r.starts_with("Redis 网络") || r == "Redis 请求超时"
+                    }) {
+                        failure = Some(reason);
                     }
                 }
-                Err(error) if matches!(error.code(), Some("NOAUTH" | "WRONGPASS" | "NOPERM")) => {
-                    auth_error = Some(redis_error(error));
-                }
-                _ => {}
             }
         }
-        Err(auth_error.unwrap_or_else(|| "Redis 网络连接失败，哨兵无法发现指定服务的主节点".into()))
+        Err(failure.unwrap_or_else(|| "Redis 网络连接失败，哨兵无法发现指定服务的主节点".into()))
     }
 
     pub(super) async fn sentinel_nodes(&self) -> Result<Vec<SentinelNode>, String> {
@@ -349,9 +390,12 @@ impl Runtime {
                 return Ok(endpoint.clone());
             }
         }
-        let endpoint = tokio::time::timeout(self.sentinel.timeout, self.discover_primary())
-            .await
-            .map_err(|_| "Redis 网络连接失败，哨兵发现主节点超时")??;
+        let endpoint = tokio::time::timeout(
+            self.sentinel.timeout * 2 + Duration::from_secs(6),
+            self.discover_primary(),
+        )
+        .await
+        .map_err(|_| "Redis 网络连接失败，哨兵发现主节点超时")??;
         *cached = Some((endpoint.clone(), Instant::now()));
         Ok(endpoint)
     }
@@ -363,7 +407,15 @@ impl Runtime {
             .map(|seed| self.data.endpoint(seed, 0))
             .collect::<RedisResult<Vec<_>>>()
             .map_err(redis_error)?;
+        let address = |e: &Endpoint| NodeAddress::new(e.host.clone(), e.port);
         let mut builder = ClusterClient::builder(seeds)
+            .node_address_map(
+                self.data
+                    .mappings
+                    .iter()
+                    .map(|(from, to)| (address(from), address(to)))
+                    .collect(),
+            )
             .retries(0)
             .connection_timeout(self.data.timeout)
             .response_timeout(Duration::from_secs(6))
@@ -372,9 +424,13 @@ impl Runtime {
             builder = builder.async_dns_resolver(ssh.clone());
         }
         let client = builder.build().map_err(redis_error)?;
-        let connection = tokio::time::timeout(self.data.timeout, client.get_async_connection())
+        // redis-rs 等待所有种子完成，再发现槽位。分别预留连接与拓扑发现的时间。
+        let budget = self.data.timeout * 2 + Duration::from_secs(6);
+        let connection = tokio::time::timeout(budget, client.get_async_connection())
             .await
-            .map_err(|_| "Redis 网络连接失败，集群拓扑发现超时")?
+            .map_err(|_| {
+                "Redis 网络连接失败，集群拓扑发现超时，请检查各节点公布的地址、节点映射和 SSH 转发"
+            })?
             .map_err(redis_error)?;
         Ok(Connection::Cluster(connection, self.data.clone()))
     }
@@ -395,6 +451,46 @@ impl Runtime {
             }
         }
         Ok(Connection::Direct(connection))
+    }
+
+    pub(super) async fn feed_client(&self, db: u32) -> Result<Client, String> {
+        let endpoint = match self.mode {
+            Mode::Standalone => self.seeds[0].clone(),
+            Mode::Sentinel => self.sentinel_primary().await?,
+            Mode::Cluster => {
+                let mut pending = FuturesUnordered::new();
+                for seed in &self.seeds {
+                    pending.push(
+                        async move { self.data.connect(seed, 0).await.map(|_| seed.clone()) },
+                    );
+                }
+                let mut chosen = None;
+                while let Some(answer) = pending.next().await {
+                    if let Ok(node) = answer {
+                        chosen = Some(node);
+                        break;
+                    }
+                }
+                chosen.ok_or("无法找到可访问的订阅入口")?
+            }
+        };
+        let mut info = self.data.endpoint(&endpoint, db).map_err(redis_error)?;
+        if let Some(ssh) = &self.data.ssh {
+            // redis-rs 的专用流接口没有 DNS resolver 钩子，禁止回退为直连或关闭证书验证。
+            if self.data.tls {
+                return Err("SSH 叠加 TLS 暂不支持独立流式连接".into());
+            }
+            let local = ssh
+                .address(endpoint)
+                .await
+                .map_err(|_| "无法建立订阅转发")?;
+            info = info.set_addr(ConnectionAddr::Tcp(local.ip().to_string(), local.port()));
+        }
+        Client::open(info).map_err(redis_error)
+    }
+
+    pub(super) async fn reset_console(&self) {
+        self.console.lock().await.take();
     }
 
     pub(super) async fn connection(&self, db: u32, console: bool) -> Result<Connection, String> {
@@ -420,7 +516,10 @@ impl Runtime {
     }
 
     pub(super) fn read_only(&self) -> bool {
-        self.profile.redis.as_ref().is_some_and(|options| options.read_only)
+        self.profile
+            .redis
+            .as_ref()
+            .is_some_and(|options| options.read_only)
     }
 
     pub(super) async fn connection_target(
@@ -481,7 +580,18 @@ fn sentinel_peer(peer: &HashMap<String, String>) -> Option<SentinelNode> {
 }
 
 async fn is_primary(connection: &mut MultiplexedConnection) -> RedisResult<bool> {
-    let response: Vec<Value> = ::redis::cmd("ROLE").query_async(connection).await?;
+    let response: Vec<Value> = match ::redis::cmd("ROLE").query_async(connection).await {
+        Ok(role) => role,
+        // 托管服务可能关闭 ROLE。只能在 INFO 也明确表明为主节点时放行。
+        Err(error) if matches!(error.code(), Some("NOPERM" | "ERR")) => {
+            let info: String = ::redis::cmd("INFO")
+                .arg("replication")
+                .query_async(connection)
+                .await?;
+            return Ok(info.lines().any(|line| line == "role:master"));
+        }
+        Err(error) => return Err(error),
+    };
     Ok(response
         .into_iter()
         .next()

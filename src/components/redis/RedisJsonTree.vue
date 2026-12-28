@@ -8,11 +8,15 @@ const expanded = shallowRef(new Set(['']));
 const numeric = Symbol('number');
 const document = computed(() => {
   try {
-    return JSON.parse(props.source, (_key, value, context) =>
-      typeof value === 'number' ? { [numeric]: context?.source ?? String(value) } : value);
+    return JSON.parse(props.source, (_key, value, context) => {
+      if (typeof value !== 'number') return value;
+      // 旧版 WebView 不提供原始数字文本，退回源文档以免显示舍入后的 ID。
+      if (!context?.source) throw new RangeError('缺少原始数字文本');
+      return { [numeric]: context.source };
+    });
   } catch (cause) {
     if (!(cause instanceof RangeError)) throw cause;
-    return JSON.parse(props.source);
+    return undefined;
   }
 });
 const rows = computed(() => {
@@ -43,7 +47,8 @@ function toggle(path) {
 </script>
 
 <template>
-  <div class="grid overflow-auto rounded-md border border-border p-1 font-mono text-xs" aria-label="JSON 树">
+  <pre v-if="document === undefined" class="whitespace-pre-wrap break-all font-mono text-xs">{{ source }}</pre>
+  <div v-else class="grid overflow-auto rounded-md border border-border p-1 font-mono text-xs" aria-label="JSON 树">
     <div v-for="row in rows" :key="row.path" class="flex min-h-7 items-start gap-1"
       :style="{ paddingInlineStart: Math.min(row.depth * 12, 240) + 'px' }">
       <Button v-if="row.branch" variant="ghost" size="icon" class="size-6 shrink-0"

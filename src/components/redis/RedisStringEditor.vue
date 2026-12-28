@@ -30,13 +30,13 @@ function switchFormat(format) {
       <span v-else>编辑格式</span>
       <SettingsSelect item-class="text-sm" :model-value="value.format" :options="formats" aria-label="String 编辑格式" class="!w-36"
         :disabled="disabled || !!result.error" @update:model-value="switchFormat" />
-      <span v-if="!label && !result.error">{{ result.length }} B · 上限 64 KiB</span>
+      <span v-if="!label && !result.error">{{ result.length }} B</span>
     </div>
     <Textarea :model-value="value.text" aria-label="String 值" :aria-invalid="!!result.error" :disabled="disabled"
       autocomplete="off" spellcheck="false" class="font-mono" :class="label ? 'min-h-36' : 'min-h-28'"
       :placeholder="value.format === 'hex' ? '例如 00 FF 2A' : value.format === 'base64' ? '例如 AP8q' : '输入 UTF-8 文本'"
       @update:model-value="text => value = { format: value.format, text }" />
     <p v-if="result.error" class="text-xs text-destructive" role="alert">{{ result.error }}</p>
-    <p v-else-if="label" class="text-right text-xs text-muted-foreground">{{ result.length }} B / 64 KiB</p>
+    <p v-else-if="label" class="text-right text-xs text-muted-foreground">{{ result.length }} B</p>
   </section>
 </template>

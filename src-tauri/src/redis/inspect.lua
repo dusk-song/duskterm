@@ -19,7 +19,8 @@ end
 
 local function member(value, score)
     if value then
-        table.insert(rows, {cell(value, 65536), cell(score or '')})
+        -- 写入核实必须比较完整成员，不能复用流和模块的预览预算。
+        table.insert(rows, {{value, #value}, cell(score or '')})
     end
 end
 

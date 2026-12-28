@@ -50,6 +50,17 @@ pub(super) fn load_config(
         return Ok(None);
     };
     let storage = storage.lock().map_err(|_| "无法访问会话存储")?;
+    // 在同一把存储锁下复核转发目标，避免读凭据后 SSH 配置恰好发生变化。
+    let mut current = redis_profile.clone();
+    super::bind_route(&storage, &mut current)?;
+    if !super::same_route(redis_profile, &current)
+        && redis_profile
+            .redis
+            .as_ref()
+            .is_some_and(|o| o.password_saved || o.sentinel_password_saved)
+    {
+        return Err("SSH 转发配置已变化，请重新确认 Redis 凭据".into());
+    }
     let saved = load_session_record(&storage, id).map_err(|_| "引用的 SSH 会话不存在")?;
     if !saved
         .protocol
@@ -96,7 +107,7 @@ impl SshTransport {
         }
     }
 
-    async fn address(&self, endpoint: Endpoint) -> io::Result<SocketAddr> {
+    pub(super) async fn address(&self, endpoint: Endpoint) -> io::Result<SocketAddr> {
         if !endpoint.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
